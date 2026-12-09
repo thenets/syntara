@@ -25,7 +25,8 @@ from opentelemetry.sdk._logs import ReadableLogRecord
 from opentelemetry.sdk._logs.export import LogRecordExportResult
 from pydantic import ValidationError
 from sqlalchemy import func
-from sqlalchemy.exc import DatabaseError, IntegrityError
+from sqlalchemy.exc import DatabaseError, IntegrityError, InterfaceError
+from sqlalchemy.exc import TimeoutError as SATimeoutError
 from sqlmodel import select
 
 from syntara.audit.logging import AUDIT_LOGGER_NAME
@@ -515,8 +516,11 @@ class AuditOutboxWorker(PeriodicWorker):
                 self._log_non_retryable_error(event, exc)
                 return  # Don't retry constraint violations
 
-            except (DatabaseError, OSError) as exc:
-                # Transient database/socket errors - retry with exponential backoff
+            except (DatabaseError, InterfaceError, SATimeoutError, OSError) as exc:
+                # Transient database/socket errors - retry with exponential backoff.
+                # InterfaceError and SATimeoutError are siblings of DatabaseError
+                # (pool-checkout timeouts, dropped driver connections) and need
+                # the same retry treatment.
                 if attempt < self._max_retries:
                     delay = self._base_delay * (2**attempt)  # 0.1s, 0.2s, 0.4s
                     self._log_retry(event, attempt + 1, delay, exc)
@@ -546,7 +550,9 @@ class AuditOutboxWorker(PeriodicWorker):
             async with self._session_factory() as session:
                 result = await session.exec(select(func.count()).select_from(AuditOutboxRecord))
                 return result.one()
-        except (DatabaseError, OSError):  # OSError covers socket/network errors like gaierror
+        # OSError covers socket/network errors like gaierror; the sqlalchemy errors
+        # cover pool checkout timeouts and dropped driver connections.
+        except (DatabaseError, InterfaceError, SATimeoutError, OSError):
             # Database may be unavailable during shutdown or transient error
             logger.warning("Unable to query pending outbox count (database unavailable, likely during shutdown)")
             return None

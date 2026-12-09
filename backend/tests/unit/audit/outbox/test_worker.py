@@ -8,7 +8,8 @@ from uuid import UUID, uuid4
 
 import pytest
 from opentelemetry.sdk._logs.export import LogRecordExportResult
-from sqlalchemy.exc import DatabaseError, IntegrityError, OperationalError
+from sqlalchemy.exc import DatabaseError, IntegrityError, InterfaceError, OperationalError
+from sqlalchemy.exc import TimeoutError as SATimeoutError
 from sqlalchemy.ext.asyncio import async_sessionmaker
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -482,6 +483,144 @@ class TestAuditEventWriterRetry:
 
         # Should have only attempted once
         assert mock_session.commit.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_retry_pool_checkout_timeout(self) -> None:
+        """Pool checkout timeouts during commit are retried with backoff, not dropped."""
+        mock_session = AsyncMock()
+        mock_session.add = MagicMock()
+
+        call_count = 0
+
+        async def commit_side_effect() -> None:
+            nonlocal call_count
+            call_count += 1
+            if call_count <= 2:
+                msg = "QueuePool limit of size 10 overflow 20 reached, connection timed out"
+                raise SATimeoutError(msg)
+
+        mock_session.commit = AsyncMock(side_effect=commit_side_effect)
+        mock_session_factory = MagicMock()
+        mock_session_factory.return_value.__aenter__ = AsyncMock(return_value=mock_session)
+        mock_session_factory.return_value.__aexit__ = AsyncMock(return_value=None)
+
+        worker = AuditOutboxWorker(
+            name="audit-outbox-worker",
+            interval_seconds=1,
+            session_factory=mock_session_factory,
+            write_session_factory=mock_session_factory,
+            coordinate=True,
+        )
+        event = _make_event()
+
+        with patch("syntara.audit.outbox.worker.logger") as mock_logger:
+            await worker._write(event)
+
+            # Should log retry warnings for both failed attempts
+            assert mock_logger.warning.call_count == 2
+            mock_logger.warning.assert_any_call(
+                "audit_event_write_retry",
+                event_id=str(event.event_id),
+                actor_id=None,
+                event_category="system_operation",
+                event_action="test_action",
+                source_component="test",
+                attempt=1,
+                max_retries=3,
+                delay=0.1,
+                exc_type="TimeoutError",
+            )
+
+            # Must not be classified as a non-retryable failure
+            mock_logger.exception.assert_not_called()
+
+        # Should have made 3 commit attempts (2 failures + 1 success)
+        assert call_count == 3
+
+    @pytest.mark.asyncio
+    async def test_retry_interface_error(self) -> None:
+        """Interface errors during commit are retried with backoff, not dropped."""
+        mock_session = AsyncMock()
+        mock_session.add = MagicMock()
+
+        call_count = 0
+
+        async def commit_side_effect() -> None:
+            nonlocal call_count
+            call_count += 1
+            if call_count <= 2:
+                msg = "connection lost"
+                raise InterfaceError(msg, None, Exception(msg))
+
+        mock_session.commit = AsyncMock(side_effect=commit_side_effect)
+        mock_session_factory = MagicMock()
+        mock_session_factory.return_value.__aenter__ = AsyncMock(return_value=mock_session)
+        mock_session_factory.return_value.__aexit__ = AsyncMock(return_value=None)
+
+        worker = AuditOutboxWorker(
+            name="audit-outbox-worker",
+            interval_seconds=1,
+            session_factory=mock_session_factory,
+            write_session_factory=mock_session_factory,
+            coordinate=True,
+        )
+        event = _make_event()
+
+        with patch("syntara.audit.outbox.worker.logger") as mock_logger:
+            await worker._write(event)
+
+            assert mock_logger.warning.call_count == 2
+            mock_logger.warning.assert_any_call(
+                "audit_event_write_retry",
+                event_id=str(event.event_id),
+                actor_id=None,
+                event_category="system_operation",
+                event_action="test_action",
+                source_component="test",
+                attempt=1,
+                max_retries=3,
+                delay=0.1,
+                exc_type="InterfaceError",
+            )
+
+            mock_logger.exception.assert_not_called()
+
+        assert call_count == 3
+
+
+# ------------------------------------------------------------------ #
+# Pending Count Transient Errors
+# ------------------------------------------------------------------ #
+
+
+class TestPendingOutboxCountTransientErrors:
+    """Pool checkout timeouts and interface errors are treated as transient unavailability."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "transient_exc",
+        [
+            SATimeoutError("connection pool checkout timed out"),
+            InterfaceError("connection lost", None, Exception("connection lost")),
+        ],
+    )
+    async def test_transient_errors_return_none(self, transient_exc: Exception) -> None:
+        """Transient errors return None (DB unavailable) instead of propagating."""
+        mock_session = AsyncMock()
+        mock_session.exec = AsyncMock(side_effect=transient_exc)
+        mock_session_factory = MagicMock()
+        mock_session_factory.return_value.__aenter__ = AsyncMock(return_value=mock_session)
+        mock_session_factory.return_value.__aexit__ = AsyncMock(return_value=None)
+
+        worker = AuditOutboxWorker(
+            name="audit-outbox-worker",
+            interval_seconds=1,
+            session_factory=mock_session_factory,
+            write_session_factory=mock_session_factory,
+            coordinate=True,
+        )
+
+        assert await worker._get_pending_outbox_count() is None
 
 
 # ------------------------------------------------------------------ #
