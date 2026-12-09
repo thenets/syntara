@@ -18,10 +18,25 @@ class TestBackgroundActivityRegistry:
         "manual_trigger",
         "scheduled_trigger",
         "execute_internal_activity",
+        "cancel_approval_requests",
+        "cancel_agentic_invocation",
     }
 
     def test_contains_exactly_expected_activities(self) -> None:
         assert set(BACKGROUND_ACTIVITY_REGISTRY.keys()) == self.EXPECTED_ACTIVITIES
+
+    def test_contains_cancellation_cleanup_activities(self) -> None:
+        """Cancellation cleanup activities must be registered on the background queue.
+
+        The workflow schedules both cleanup activities on its own task queue
+        when cancelled; built-in executions run on the background queue, so a
+        missing entry means the activity can never be dispatched there.
+        """
+        missing = {"cancel_approval_requests", "cancel_agentic_invocation"} - BACKGROUND_ACTIVITY_REGISTRY.keys()
+        assert not missing, (
+            f"Cancellation cleanup activity(ies) {missing} missing from "
+            "BACKGROUND_ACTIVITY_REGISTRY — cancelled built-in workflows cannot run them."
+        )
 
     def test_is_strict_subset_of_main_registry(self) -> None:
         """Every background activity must also appear in the main registry."""

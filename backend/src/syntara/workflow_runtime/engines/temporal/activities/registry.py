@@ -100,13 +100,18 @@ ACTIVITY_REGISTRY: dict[ActivityName, Callable[..., Any]] = {
 
 # Activities for built-in workflows only. Background worker runs a smaller
 # footprint excluding user-facing executor activities. Both trigger types
-# required: manual_trigger and scheduled_trigger.
+# required: manual_trigger and scheduled_trigger. The cancellation cleanup
+# activities are also scheduled by the workflow itself on cancel, so they must
+# be dispatchable on the background queue even though built-in workflows have
+# no user-facing executors to clean up after.
 _BACKGROUND_ACTIVITIES: list[Callable[..., Any]] = [
     register_activity_monitoring,
     fetch_workflow_runtime_settings,
     manual_trigger,
     scheduled_trigger,
     execute_internal_activity,
+    cancel_approval_requests_activity,
+    cancel_agentic_invocation_activity,
 ]
 
 BACKGROUND_ACTIVITY_REGISTRY: dict[ActivityName, Callable[..., Any]] = {
