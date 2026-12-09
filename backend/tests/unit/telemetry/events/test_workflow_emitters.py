@@ -129,6 +129,33 @@ class TestEmitActivities:
         mock_dispatcher.dispatch.assert_not_called()
 
     @patch("syntara.telemetry.events.workflow_emitters.AuditEventDispatcher")
+    @pytest.mark.parametrize(
+        "activity_name",
+        ["body-1#iter-2", "body-1#iter-2#iter-1"],
+    )
+    def test_resolves_definition_for_loop_iteration_activity(
+        self, mock_dispatcher: MagicMock, activity_name: str
+    ) -> None:
+        """Loop-iteration activities carry a composite name.
+
+        Their event must still resolve the base node's definition instead of
+        an empty one.
+        """
+        activity = self._make_activity(status=ActivityStatus.COMPLETED, activity_name=activity_name)
+        old_values = {"status": ActivityStatus.RUNNING}
+        node_def = {"type": "script", "name": "loop body"}
+
+        emit_activities(
+            execution_id=uuid4(),
+            activity_definitions_map={"body-1": node_def},
+            updated_activities=[(activity, old_values)],
+        )
+
+        mock_dispatcher.dispatch.assert_called_once()
+        event = mock_dispatcher.dispatch.call_args[0][0]
+        assert event.node_def == node_def
+
+    @patch("syntara.telemetry.events.workflow_emitters.AuditEventDispatcher")
     def test_does_not_raise_on_exception(self, mock_dispatcher: MagicMock) -> None:
         mock_dispatcher.dispatch.side_effect = RuntimeError("boom")
         activity = self._make_activity(status=ActivityStatus.COMPLETED)

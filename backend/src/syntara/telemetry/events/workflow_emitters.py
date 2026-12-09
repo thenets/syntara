@@ -19,6 +19,7 @@ from syntara.workflow_core.models import (
 from syntara.workflows.audit.node_execution import NodeExecutedEvent
 from syntara.workflows.models.activity_execution import TERMINAL_ACTIVITY_STATUSES, ActivityStatus
 from syntara.workflows.models.execution import ExecutionStatus
+from syntara.workflows.utils.loop_iteration_names import strip_all_iteration_suffixes
 
 if TYPE_CHECKING:
     from uuid import UUID
@@ -72,7 +73,10 @@ def emit_activities(
             if not telemetry_status:
                 continue
 
-            activity_def = activity_definitions_map.get(activity.activity_name, {})
+            # Loop iterations carry composite names (<node>#iter-N); the map is
+            # keyed by plain node id, so normalize before the lookup.
+            base_name = strip_all_iteration_suffixes(activity.activity_name)
+            activity_def = activity_definitions_map.get(base_name, {})
             node_type = activity.node_type
             duration_ms: int | None = None
             if activity.started_at and activity.completed_at:
