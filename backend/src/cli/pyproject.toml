@@ -8,7 +8,7 @@ requires-python = ">=3.10"
 dependencies = [
     "click>=8.0",
     "syntara-api-client",
-    "typer>=0.9.0",
+    "typer>=0.9.0,<0.27.0",
     "pyyaml>=6.0",
 ]
 
