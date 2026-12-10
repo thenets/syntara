@@ -1948,3 +1948,126 @@ class TestDetachInFlightPredecessors:
 
         assert "node_a" in wf._detached_nodes
         assert "node_b" not in wf._detached_nodes
+
+
+# ---------------------------------------------------------------------------
+# Tests: Converge abandoning a still-iterating loop on a losing branch
+# ---------------------------------------------------------------------------
+
+
+def _build_loop_converge_graph(converge_params: dict[str, Any]) -> WorkflowGraph:
+    """Build a race graph: a fast branch and a loop branch feeding one converge.
+
+    trigger -> wait_node -------> converge_node -> final_node
+    trigger -> loop_node -iterate-> loop_body
+               loop_body (feedback) -> loop_node
+               loop_node -complete-> converge_node
+    """
+    backend = InMemoryGraphBackend()
+    backend.add_node("trigger", {"id": "trigger", "type": "manual_trigger", "parameters": {}})
+    backend.add_node("wait_node", {"id": "wait_node", "type": "wait", "parameters": {}})
+    backend.add_node("loop_node", {"id": "loop_node", "type": "loop", "parameters": {}})
+    backend.add_node("loop_body", {"id": "loop_body", "type": "script_python", "parameters": {}})
+    backend.add_node(
+        "converge_node",
+        {"id": "converge_node", "type": "converge", "parameters": converge_params},
+    )
+    backend.add_node("final_node", {"id": "final_node", "type": "script_python", "parameters": {}})
+    backend.add_edge("trigger", "wait_node", None)
+    backend.add_edge("trigger", "loop_node", None)
+    backend.add_edge("loop_node", "loop_body", {"from_port": "iterate"})
+    backend.add_edge("loop_body", "loop_node", None)
+    backend.add_edge("loop_node", "converge_node", {"from_port": "complete"})
+    backend.add_edge("wait_node", "converge_node", None)
+    backend.add_edge("converge_node", "final_node", None)
+    return WorkflowGraph(backend)
+
+
+def _make_racing_loop_workflow(
+    converge_params: dict[str, Any],
+) -> tuple[OrchestratorWorkflow, WorkflowGraph, dict[str, asyncio.Task[Any]]]:
+    """Create the mid-iteration loop state of the converge race.
+
+    The fast branch (wait_node) has completed; the loop is mid-iteration: its
+    controller last routed "iterate", the body step of this iteration is still
+    in flight, and both loop nodes keep namespaces from earlier iterations.
+    """
+    wf = _make_workflow()
+    graph = _build_loop_converge_graph(converge_params)
+    wf._build_converge_branch_nodes_index(graph)
+    wf.resolver.set_namespace("wait_node", {"status": "completed"})
+    wf.resolver.set_namespace("loop_node", {"status": "completed"})
+    wf.resolver.set_namespace("loop_body", {"status": "completed"})
+    wf.node_control_data["loop_node"] = {"next_port": "iterate", "current_index": 1}
+    wf.loop_body_map["loop_body"] = "loop_node"
+    wf.loop_body_map["loop_node"] = "loop_node"
+    pending: dict[str, asyncio.Task[Any]] = {"loop_body": MagicMock(spec=asyncio.Task)}
+    return wf, graph, pending
+
+
+class TestConvergeAbandonsIteratingLoop:
+    """A loop on a branch the converge decided without must stop iterating."""
+
+    def test_any_converge_marks_losing_branch_loop_skipped(self) -> None:
+        """Gate satisfied by the fast branch: the mid-iteration loop is marked skipped."""
+        wf, graph, pending = _make_racing_loop_workflow({"strategy": "any", "n_required": 1})
+        converge_node = graph.get_node("converge_node")
+        is_loop_iterate = False
+
+        result = wf._should_skip_successor(converge_node, "wait_node", is_loop_iterate, pending, graph)
+
+        assert result is False  # gate satisfied, converge fires
+        assert "loop_node" in wf.skipped_nodes
+        assert "loop_node" not in wf.failed_nodes
+        assert "loop_node" not in wf._detached_nodes
+
+    def test_abandoned_loop_not_rescheduled_after_in_flight_body_completes(self) -> None:
+        """The in-flight body step completing must not re-enter the abandoned loop."""
+        wf, graph, pending = _make_racing_loop_workflow({"strategy": "any", "n_required": 1})
+        converge_node = graph.get_node("converge_node")
+        is_loop_iterate = False
+        assert wf._should_skip_successor(converge_node, "wait_node", is_loop_iterate, pending, graph) is False
+
+        _run_schedule_successors(wf, "loop_body", graph, pending)
+        wf._check_loop_body_completion("loop_body", graph, pending)
+
+        assert "loop_node" not in pending
+
+    def test_failed_converge_marks_iterating_branch_loop_skipped(self) -> None:
+        """A fail-fast converge failure also stops a still-iterating branch loop."""
+        wf, graph, pending = _make_racing_loop_workflow({"strategy": "all"})
+
+        wf._fail_converge_node("converge_node", "gate failed", graph, pending)
+
+        assert "converge_node" in wf.failed_nodes
+        assert "loop_node" in wf.skipped_nodes
+
+    @pytest.mark.parametrize("abandoned_via", ["skipped_nodes", "_detached_nodes"])
+    def test_abandoned_loop_completion_schedules_no_iteration(self, abandoned_via: str) -> None:
+        """An abandoned loop's own in-flight completion must not schedule the next body step."""
+        wf = _make_workflow()
+        wf.resolver.set_namespace("loop_node", {"status": "completed"})
+        wf.resolver.set_namespace("loop_body", {"status": "completed"})
+        wf.node_control_data["loop_node"] = {"next_port": "iterate"}
+        getattr(wf, abandoned_via).add("loop_node")
+        graph = _build_loop_converge_graph({"strategy": "any", "n_required": 1})
+        pending: dict[str, asyncio.Task[Any]] = {}
+
+        _run_schedule_successors(wf, "loop_node", graph, pending)
+
+        assert "loop_body" not in pending
+
+    @pytest.mark.parametrize("abandoned_via", ["skipped_nodes", "_detached_nodes"])
+    def test_loop_body_completion_ignores_abandoned_loop(self, abandoned_via: str) -> None:
+        """The loop re-entry check must bail out when the parent loop was abandoned."""
+        wf = _make_workflow()
+        graph = _build_loop_converge_graph({"strategy": "any", "n_required": 1})
+        wf.resolver.set_namespace("loop_body", {"status": "completed"})
+        wf.loop_body_map["loop_body"] = "loop_node"
+        getattr(wf, abandoned_via).add("loop_node")
+        pending: dict[str, asyncio.Task[Any]] = {}
+
+        with patch("asyncio.create_task") as mock_create_task:
+            wf._check_loop_body_completion("loop_body", graph, pending)
+
+        mock_create_task.assert_not_called()

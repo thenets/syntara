@@ -1005,6 +1005,15 @@ class OrchestratorWorkflow(WorkflowRetryMixin, WorkflowConvergeMixin, WorkflowAp
         from_port = self._determine_output_port(completed_node_id)
         completed_node = graph.get_node(completed_node_id)
 
+        # A loop abandoned by a converge decision (skipped or detached) must not
+        # schedule its next iteration when its in-flight controller completes:
+        # its branch already lost the race and the loop records as skipped.
+        if completed_node.type == NodeType.LOOP and (
+            completed_node_id in self.skipped_nodes or completed_node_id in self._detached_nodes
+        ):
+            workflow.logger.info(f"Abandoned loop {completed_node_id} routed in flight — not scheduling successors")
+            return
+
         # Control-flow nodes must always have routing port data
         if from_port is None and completed_node.type in (
             NodeType.CONDITION,
@@ -1160,6 +1169,11 @@ class OrchestratorWorkflow(WorkflowRetryMixin, WorkflowConvergeMixin, WorkflowAp
 
         parent_loop_id = self.loop_body_map[completed_node_id]
         if parent_loop_id in self.failed_nodes:
+            return
+        # A converge decision can abandon the loop while a body step is still
+        # in flight: the loop is then skipped (or its controller detached) and
+        # this in-flight step is the last one that runs.
+        if parent_loop_id in self.skipped_nodes or parent_loop_id in self._detached_nodes:
             return
         if self._loop_body_complete(parent_loop_id) and not self._loop_has_pending_nodes(parent_loop_id, pending_tasks):
             self._clear_loop_body(parent_loop_id)
