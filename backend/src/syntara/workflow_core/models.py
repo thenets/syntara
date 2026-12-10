@@ -1164,8 +1164,10 @@ class MissedSchedulePolicy(StrEnum):
 
 
 # Standard 5-field cron: minute hour day-of-month month day-of-week
-# Each field allows digits, ranges (1-5), lists (1,3,5), steps (*/5), and wildcards (*)
-_CRON_FIELD = r"(\*|(?a:\d+)(?:-(?a:\d+))?(?:,(?a:\d+)(?:-(?a:\d+))?)*)(?:/(?a:\d+))?"
+# Each comma-separated item can independently be a wildcard, a number or a
+# range, each with its own optional /n step (e.g. 1-5, 8-18/2,22 or */20,5)
+_CRON_ITEM = r"(?a:\*|\d+(?:-\d+)?)(?:/(?a:\d+))?"
+_CRON_FIELD = rf"{_CRON_ITEM}(?:,{_CRON_ITEM})*"
 _CRON_PATTERN = re.compile(rf"^\s*{_CRON_FIELD}\s+{_CRON_FIELD}\s+{_CRON_FIELD}\s+{_CRON_FIELD}\s+{_CRON_FIELD}\s*$")
 
 _CRON_RANGES: list[tuple[str, int, int]] = [
@@ -1176,18 +1178,22 @@ _CRON_RANGES: list[tuple[str, int, int]] = [
     ("day-of-week", 0, 7),
 ]
 
-_CRON_NUMERIC = re.compile(r"(?a:\d+)")
-
 
 def _validate_cron_ranges(expr: str) -> None:
     """Validate that numeric values in each cron field are within allowed ranges."""
     fields = expr.split()
     for field, (name, lo, hi) in zip(fields, _CRON_RANGES, strict=False):
-        for m in _CRON_NUMERIC.finditer(field):
-            val = int(m.group())
-            if val < lo or val > hi:
-                msg = f"Invalid cron expression: {name} must be {lo}-{hi}, got {val}"
-                raise SafeValueError(msg)
+        for item in field.split(","):
+            # The /n step portion is not a field value: it may exceed the
+            # field range (e.g. */24 hours fires only at midnight).
+            base, _, _ = item.partition("/")
+            if base == "*":
+                continue
+            for value in base.split("-"):
+                val = int(value)
+                if val < lo or val > hi:
+                    msg = f"Invalid cron expression: {name} must be {lo}-{hi}, got {val}"
+                    raise SafeValueError(msg)
 
 
 # Lazy-initialised cache of valid IANA timezone names (frozenset for O(1) lookups).
