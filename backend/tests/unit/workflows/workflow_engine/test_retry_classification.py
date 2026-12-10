@@ -1026,6 +1026,82 @@ def test_skipped_loop_successors_run_after_retrying_a_body_failure() -> None:
     assert downstream._should_restore_node("step_2", graph) is False
 
 
+def _loop_body_approval_graph() -> WorkflowGraph:
+    """Build trigger -> loop_1 (approval -> failing_step) -> after.
+
+    The loop's body is an approval followed by a failing step, reached through
+    the ``iterate`` port; the feedback edge back to the controller is stripped
+    at graph build time, as in a real engine graph.
+    """
+    backend = InMemoryGraphBackend()
+    backend.add_node("trigger", {"id": "trigger", "type": "manual_trigger", "parameters": {}})
+    backend.add_node("loop_1", {"id": "loop_1", "type": "loop", "parameters": {}})
+    backend.add_node("approval", {"id": "approval", "type": "approval", "parameters": {}})
+    backend.add_node("failing_step", {"id": "failing_step", "type": "script_bash", "parameters": {}})
+    backend.add_node("after", {"id": "after", "type": "script_bash", "parameters": {}})
+    backend.add_edge("trigger", "loop_1", None)
+    backend.add_edge("loop_1", "approval", {"from_port": "iterate"})
+    backend.add_edge("approval", "failing_step", None)
+    backend.add_edge("loop_1", "after", {"from_port": "complete"})
+    return WorkflowGraph(backend)
+
+
+@pytest.mark.asyncio
+async def test_default_selection_keeps_a_body_failed_loop_in_replay_mode(mock_wf: MagicMock) -> None:
+    """A loop whose row failed only through a body step must not run live.
+
+    The engine records the loop itself as failed when one of its body steps
+    fails, so the default "all failed steps" selection hands the engine both the
+    failed body step and the loop. A loop that counts as a retry point executes
+    live from its first iteration, which would repeat completed iterations and
+    re-prompt approvals the source run already decided. The selected body step
+    is the resume point, so the loop has to stay in replay/restore mode — the
+    same routing an explicit selection of just the body step produces.
+    """
+    wf = _make_workflow({"retry_from_execution_id": "src-1", "eligible_point_ids": ["failing_step", "loop_1"]})
+    wf._retry_live_loop_ids = set()
+    wf._active_loop_iteration = {}
+    wf._retry_loop_record_states = {}
+    graph = _loop_body_approval_graph()
+
+    async def _activity(name: Any, *_args: Any, **_kwargs: Any) -> Any:  # noqa: ANN401
+        if name == ActivityName.RETRY_SOURCE_STATE:
+            return {
+                "activity_statuses": {
+                    "loop_1": ActivityStatus.FAILED.value,
+                    "approval": ActivityStatus.COMPLETED.value,
+                    "failing_step": ActivityStatus.FAILED.value,
+                    "after": ActivityStatus.SKIPPED.value,
+                },
+                "temporal_activity_statuses": {
+                    "loop_1": ActivityStatus.FAILED.value,
+                    "approval_iter_0": ActivityStatus.COMPLETED.value,
+                    "failing_step_iter_0": ActivityStatus.COMPLETED.value,
+                    "approval_iter_1": ActivityStatus.COMPLETED.value,
+                    "failing_step_iter_1": ActivityStatus.FAILED.value,
+                },
+                "temporal_activity_timestamps": {},
+            }
+        if name == ActivityName.RETRY_CONTROL_PORTS:
+            return {}
+        pytest.fail(f"unexpected activity {name}")
+
+    mock_wf.execute_activity = AsyncMock(side_effect=_activity)
+
+    await wf._prepare_retry(graph)
+    wf.loop_body_map = {"approval": "loop_1", "failing_step": "loop_1"}
+
+    # The loop is no longer an extra retry point: the failed body step is it.
+    assert wf.retry_context["eligible_point_ids"] == ["failing_step"]
+    assert wf._should_replay_loop("loop_1") is True
+    assert wf._retry_selected_failure_paths == {"failing_step": [[1]]}
+    # Completed body steps restore instead of re-running, in the iterations the
+    # source run finished and in the failed one before the failing step ran.
+    for current_index in (0, 1):
+        wf.node_control_data = {"loop_1": {"current_index": current_index}}
+        assert wf._should_restore_node("approval", graph) is True, current_index
+
+
 # ---------------------------------------------------------------------------
 # Restoring a node: fetch, inject, and the fall-through cases
 # ---------------------------------------------------------------------------

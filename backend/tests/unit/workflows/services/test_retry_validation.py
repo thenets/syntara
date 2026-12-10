@@ -1030,6 +1030,65 @@ async def test_validate_retry_keeps_loop_control_as_a_failed_start_point() -> No
         assert verdict.eligible_point_ids == ["loop_1"]
 
 
+def _body_failed_loop_definition() -> dict[str, Any]:
+    """A for_each loop whose single body step is the failing one."""
+    return {
+        "triggers": TRIGGERS,
+        "nodes": [
+            {"id": "loop_1", "type": "loop", "parameters": {}},
+            {"id": "body_step", "type": "script_bash", "parameters": {"code": "exit 1"}},
+        ],
+        "edges": [
+            {"from": "trigger_1", "to": "loop_1"},
+            {"from": "loop_1", "to": "body_step", "from_port": "iterate"},
+        ],
+    }
+
+
+def _loop_body_failed_run(execution: Mock) -> AsyncSession:
+    """A source run whose loop and one body-step iteration are both failed.
+
+    The loop's own activity row is recorded failed when a body step fails, so
+    both rows appear in the failed set the default selection expands to.
+    """
+    return _run_session(
+        execution,
+        _body_failed_loop_definition(),
+        failed=[_make_activity("loop_1"), _make_activity("body_step#iter-1")],
+    )
+
+
+@pytest.mark.asyncio
+async def test_validate_retry_default_selection_excludes_loop_superseded_by_failed_body_step() -> None:
+    """A loop that failed only through its body is not an independent retry point.
+
+    Treating it as one makes the retry execute the loop live from its first
+    iteration, repeating completed work and re-prompting approvals the source
+    run already decided. The failed body step is the resume point, and the
+    reported selection must say so.
+    """
+    execution = _make_execution(ExecutionStatus.FAILED)
+    verdict = await validate_retry_from_failure(_loop_body_failed_run(execution), execution.id, [])
+
+    assert verdict.eligible is True
+    assert verdict.eligible_point_ids == ["body_step"]
+
+
+@pytest.mark.asyncio
+async def test_validate_retry_explicit_selection_excludes_loop_superseded_by_body_step() -> None:
+    """Selecting both the loop and its failed body step resumes at the body step.
+
+    The engine replays the loop up to the selected body occurrence either way,
+    so the reported selection must not advertise the loop as a live start point.
+    """
+    execution = _make_execution(ExecutionStatus.FAILED)
+    verdict = await validate_retry_from_failure(_loop_body_failed_run(execution), execution.id, ["body_step", "loop_1"])
+
+    assert verdict.eligible is True
+    assert verdict.eligible_point_ids == ["body_step"]
+    assert verdict.step_count_by_eligible_point == {"body_step": verdict.total_step_count}
+
+
 @pytest.mark.asyncio
 async def test_validate_retry_rejects_empty_selection_with_no_failed_nodes() -> None:
     """Defaulting still rejects when there are no failed nodes at all to default to."""

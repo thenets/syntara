@@ -205,6 +205,7 @@ class WorkflowRetryMixin:
                 },
             ).items()
         }
+        self._drop_loops_superseded_by_a_selected_body_step()
         source_state = await workflow.execute_activity(
             ActivityName.RETRY_SOURCE_STATE,
             args=[self.retry_context["retry_from_execution_id"]],
@@ -751,6 +752,30 @@ class WorkflowRetryMixin:
         # set by the loop-back edge. It still needs synthetic traversal up to the
         # exact failed occurrence.
         return bool(selected & self._loop_bodies.get(loop_node_id, set()))
+
+    def _drop_loops_superseded_by_a_selected_body_step(self) -> None:
+        """Drop a selected loop when one of its body steps is selected too.
+
+        A body failure marks its loop as failed in the source run, so a default
+        "all failed steps" selection picks the loop up as if it were an
+        independent failure. A loop that counts as a retry point executes live
+        from its first iteration, which would repeat completed iterations and
+        re-prompt approvals the source run already decided. The selected body
+        step is the resume target: dropping the loop keeps it in replay/restore
+        mode, the routing an explicit selection of that body step alone
+        produces.
+        """
+        points = self.retry_context.get("eligible_point_ids") or []
+        selected = {strip_iteration_suffix(point) for point in points}
+        superseded = {
+            loop_id
+            for loop_id, body_nodes in self._loop_bodies.items()
+            if loop_id in selected and selected & body_nodes
+        }
+        if superseded:
+            self.retry_context["eligible_point_ids"] = [
+                point for point in points if strip_iteration_suffix(point) not in superseded
+            ]
 
     async def _restore_retry_loop_record(self, loop_node_id: str) -> dict[str, Any]:
         """Restore the source loop row once and cache its resolved input/output."""

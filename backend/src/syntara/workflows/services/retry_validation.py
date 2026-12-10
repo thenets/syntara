@@ -80,11 +80,13 @@ from typing import TYPE_CHECKING, Any
 
 from sqlmodel import select
 
+from syntara.workflow_core.models import NodeType
 from syntara.workflow_core.utils.credential_scrubber import REDACTED
 from syntara.workflows.exceptions import ExecutionNotFoundError
 from syntara.workflows.models.activity_execution import ActivityExecution, ActivityStatus
 from syntara.workflows.models.execution import Execution, ExecutionStatus
 from syntara.workflows.models.workflow_version import WorkflowVersion
+from syntara.workflows.utils.loop_body_nodes import collect_loop_bodies
 from syntara.workflows.utils.loop_iteration_names import (
     LOOP_ITERATION_SEP,
     strip_all_iteration_suffixes,
@@ -471,6 +473,41 @@ def _eligible_points(
     return set(expanded) - (seen - heads)
 
 
+def _loops_superseded_by_a_selected_body_step(
+    snapshot_def: dict[str, Any],
+    selected: list[str],
+) -> set[str]:
+    """Return selected loop node ids whose failed body step is selected too.
+
+    A loop's activity row is recorded failed whenever one of its body steps
+    fails, so the default "all failed steps" selection otherwise reports the
+    loop as a start point next to the body step that is the real resume
+    target. Body membership is derived with the same iterate-port seeding the
+    engine uses, so both layers agree on which nodes belong to a loop.
+    """
+    selected_ids = {strip_iteration_suffix(point) for point in selected}
+    if not selected_ids:
+        return set()
+    loop_ids = {
+        node["id"]
+        for node in definition_nodes(snapshot_def)
+        if node.get("type") == NodeType.LOOP.value and isinstance(node.get("id"), str)
+    }
+    if not loop_ids:
+        return set()
+    edges = snapshot_def.get("edges", []) or []
+    iterate_successors = {
+        loop_id: [
+            edge["to"]
+            for edge in edges
+            if edge.get("from") == loop_id and edge.get("from_port") == "iterate" and edge.get("to") != loop_id
+        ]
+        for loop_id in loop_ids
+    }
+    bodies = collect_loop_bodies(build_successors(snapshot_def), iterate_successors)
+    return {loop_id for loop_id in loop_ids if loop_id in selected_ids and selected_ids & bodies.get(loop_id, set())}
+
+
 def _version_reason(
     normalized: list[str],
     snapshot: WorkflowVersion | None,
@@ -797,6 +834,17 @@ async def validate_retry_from_failure(
         _sanitized_replacements(snapshot_def, failed_ids, completed_outputs, successors) if snapshot is not None else {}
     )
     replacement_ids = {node_id for ids in replacements.values() for node_id in ids}
+
+    # A loop whose row failed only through a failed body step is not an
+    # independent start point: the engine replays the loop up to the selected
+    # body occurrence rather than executing it live from its first iteration,
+    # so the reported selection must not advertise the loop as a live point.
+    if normalized:
+        superseded_loops = (
+            _loops_superseded_by_a_selected_body_step(snapshot_def, normalized) if snapshot is not None else set()
+        )
+        if superseded_loops:
+            normalized = [point for point in normalized if strip_iteration_suffix(point) not in superseded_loops]
 
     reason, reported_selection, sanitized, auto_included, counts_apply = _retry_selection_reason(
         source,
