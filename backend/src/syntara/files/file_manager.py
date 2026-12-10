@@ -26,7 +26,7 @@ from syntara.files import storage, validators
 from syntara.files.audit.file_integrity_failed import FileIntegrityFailedEvent
 from syntara.files.audit.files_uploaded import FilesUploadedEvent
 from syntara.files.exceptions import FileError, FileIntegrityError, FileStorageUnavailableError, FileValidationError
-from syntara.files.models import FileMetadata, FileStatus
+from syntara.files.models import FILE_TERMINAL_STATUSES, FileMetadata, FileStatus
 from syntara.files.retrievers.base import BaseRetriever
 from syntara.files.retrievers.s3 import S3FileRetriever
 from syntara.files.storage import sanitize_filename
@@ -531,6 +531,76 @@ class FileManager:
 
         return {pid: (pid not in projects) for pid in project_ids}
 
+    async def claim_file_for_conversion(
+        self,
+        file_id: UUID,
+        session: AsyncSession,
+    ) -> bool:
+        """Atomically claim a pending file for conversion.
+
+        Locks the row, re-reads its status and flips it from
+        PENDING_CONVERSION to CONVERTING while holding the lock, so when
+        several conversion attempts of the same file overlap, only the one
+        that saw the file as pending under the lock proceeds; every other
+        attempt must skip the file. The claim is written through the ORM
+        flush so audit metadata is maintained like any other status change.
+
+        The locked re-read refreshes the cached copy of the file held by
+        the session it runs on. Callers that keep working with a
+        FileMetadata loaded elsewhere (the document conversion task) must
+        pass a dedicated session, so their in-memory copy keeps the
+        pre-claim state the conversion service validates.
+
+        Args:
+            file_id: UUID of the file to claim
+            session: Database session
+
+        Returns:
+            True if this call claimed the file, False if the file was not
+            in PENDING_CONVERSION status.
+
+        """
+        locked = await self._get_locked_file_metadata(file_id, session)
+        if locked is None or locked.status != FileStatus.PENDING_CONVERSION:
+            await session.commit()
+            return False
+
+        locked.status = FileStatus.CONVERTING
+        session.add(locked)
+        await session.commit()
+
+        logger.info("File claimed for conversion", file_id=file_id)
+        return True
+
+    @staticmethod
+    async def _get_locked_file_metadata(
+        file_id: UUID,
+        session: AsyncSession,
+    ) -> FileMetadata | None:
+        """Re-read a file row under a lock, refreshing any cached copy.
+
+        The row lock is held until the surrounding transaction commits, so
+        a status check made on the returned row and the writes that follow
+        it are atomic against concurrent conversion attempts: an attempt
+        that reached a terminal state first blocks this read until it
+        commits, and this copy then sees that terminal status.
+
+        Args:
+            file_id: UUID of the file to lock
+            session: Database session
+
+        Returns:
+            The locked FileMetadata, or None if the row does not exist.
+
+        """
+        result = await session.exec(
+            select(FileMetadata)
+            .where(col(FileMetadata.id) == file_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        return result.one_or_none()
+
     async def update_file_status(
         self,
         file_id: UUID,
@@ -543,6 +613,10 @@ class FileManager:
         """Update file conversion status in database.
 
         Used by DocumentConversionTask to update status after conversion.
+        Terminal statuses (CONVERTED, CONVERSION_FAILED) are final: the row
+        is re-read under a lock before writing, so a write for a file that
+        already reached a terminal state is skipped and a conversion
+        attempt that lost a race can never move the file out of it.
 
         Args:
             file_id: UUID of the file to update
@@ -563,13 +637,40 @@ class FileManager:
             msg = f"File not found: {file_id}"
             raise SafeValueError(msg)
 
-        file_metadata.status = status
-        if converted_content_path is not None:
-            file_metadata.converted_content_path = converted_content_path
-        if conversion_error is not None:
-            file_metadata.conversion_error = conversion_error
+        if file_metadata.status in FILE_TERMINAL_STATUSES:
+            logger.info(
+                "Ignoring file status update, file already in terminal state",
+                file_id=file_id,
+                current_status=file_metadata.status.value,
+                requested_status=status.value,
+            )
+            return file_metadata
 
-        session.add(file_metadata)
+        # Re-read under the row lock so the terminal-state check and the
+        # write below are atomic against a concurrent attempt that reached
+        # a terminal state between the read above and this one.
+        locked = await self._get_locked_file_metadata(file_id, session)
+        if locked is None:
+            msg = f"File not found: {file_id}"
+            raise SafeValueError(msg)
+
+        if locked.status in FILE_TERMINAL_STATUSES:
+            logger.info(
+                "File status update skipped, file already reached a terminal state",
+                file_id=file_id,
+                requested_status=status.value,
+            )
+            return locked
+
+        # Write through the ORM flush so the status change maintains
+        # updated_at and the audit trail like any other metadata change.
+        locked.status = status
+        if converted_content_path is not None:
+            locked.converted_content_path = converted_content_path
+        if conversion_error is not None:
+            locked.conversion_error = conversion_error
+
+        session.add(locked)
         await session.commit()
 
         logger.info(
@@ -578,7 +679,7 @@ class FileManager:
             status=status.value,
         )
 
-        return file_metadata
+        return locked
 
 
 # ===================================================

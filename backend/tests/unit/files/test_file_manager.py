@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 from syntara.core.exceptions import SafeValueError
 from syntara.files.exceptions import FileStorageUnavailableError
 from syntara.files.file_manager import FileManager
-from syntara.files.models import FileMetadata, FileStatus
+from syntara.files.models import FILE_TERMINAL_STATUSES, FileMetadata, FileStatus
 
 # =============================================================================
 # S3 configuration and graceful degradation
@@ -440,13 +440,16 @@ async def test_update_file_status_success() -> None:
     file_id = uuid4()
 
     mock_file = Mock()
-    mock_file.status = FileStatus.PENDING_CONVERSION
+    mock_file.status = FileStatus.CONVERTING
     mock_file.converted_content_path = None
     mock_file.conversion_error = None
 
     mock_session = AsyncMock()
-    mock_session.get.return_value = mock_file
     mock_session.add = Mock()
+    mock_session.get.return_value = mock_file
+    mock_result = Mock()
+    mock_result.one_or_none.return_value = mock_file
+    mock_session.exec.return_value = mock_result
 
     result = await fm.update_file_status(
         file_id,
@@ -458,6 +461,7 @@ async def test_update_file_status_success() -> None:
     assert result is mock_file
     assert mock_file.status == FileStatus.CONVERTED
     assert mock_file.converted_content_path == "/path/to/content.md"
+    mock_session.exec.assert_called_once()
     mock_session.add.assert_called_once_with(mock_file)
     mock_session.commit.assert_called_once()
 
@@ -474,8 +478,11 @@ async def test_update_file_status_with_error() -> None:
     mock_file.status = FileStatus.CONVERTING
 
     mock_session = AsyncMock()
-    mock_session.get.return_value = mock_file
     mock_session.add = Mock()
+    mock_session.get.return_value = mock_file
+    mock_result = Mock()
+    mock_result.one_or_none.return_value = mock_file
+    mock_session.exec.return_value = mock_result
 
     result = await fm.update_file_status(
         file_id,
@@ -487,6 +494,8 @@ async def test_update_file_status_with_error() -> None:
     assert result is mock_file
     assert mock_file.status == FileStatus.CONVERSION_FAILED
     assert mock_file.conversion_error == "Conversion timeout"
+    mock_session.add.assert_called_once_with(mock_file)
+    mock_session.commit.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -502,6 +511,129 @@ async def test_update_file_status_not_found_raises() -> None:
 
     with pytest.raises(SafeValueError, match="File not found"):
         await fm.update_file_status(file_id, FileStatus.CONVERTED, mock_session)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal_status", sorted(FILE_TERMINAL_STATUSES, key=lambda s: s.value))
+async def test_update_file_status_does_not_overwrite_terminal_status(terminal_status: FileStatus) -> None:
+    """A status write must never move a file out of a terminal state.
+
+    Two conversion attempts of one file can overlap (e.g. a retried
+    background task). The attempt that loses the race must not overwrite
+    the terminal status the winner already committed.
+    """
+    from uuid import uuid4
+
+    fm = FileManager()
+    file_id = uuid4()
+
+    mock_file = Mock()
+    mock_file.status = terminal_status
+
+    mock_session = AsyncMock()
+    mock_session.get.return_value = mock_file
+
+    requested = FileStatus.CONVERSION_FAILED if terminal_status == FileStatus.CONVERTED else FileStatus.CONVERTED
+
+    result = await fm.update_file_status(file_id, requested, mock_session)
+
+    assert result is mock_file
+    assert mock_file.status == terminal_status
+    mock_session.exec.assert_not_called()
+    mock_session.commit.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_update_file_status_skips_when_row_already_terminal() -> None:
+    """The write is skipped when the locked row already reached a terminal state.
+
+    The read can still see a non-terminal status (the winner has not
+    committed yet); the re-read under the row lock sees the winner's
+    terminal status and keeps it intact.
+    """
+    from uuid import uuid4
+
+    fm = FileManager()
+    file_id = uuid4()
+
+    mock_file = Mock()
+    mock_file.status = FileStatus.CONVERTING
+
+    locked_file = Mock()
+    locked_file.status = FileStatus.CONVERTED
+    locked_file.converted_content_path = None
+    locked_file.conversion_error = None
+
+    mock_session = AsyncMock()
+    mock_session.get.return_value = mock_file
+    mock_result = Mock()
+    mock_result.one_or_none.return_value = locked_file
+    mock_session.exec.return_value = mock_result
+
+    result = await fm.update_file_status(
+        file_id,
+        FileStatus.CONVERSION_FAILED,
+        mock_session,
+        conversion_error="straggler attempt failed",
+    )
+
+    assert result is locked_file
+    assert result.status == FileStatus.CONVERTED
+    assert result.conversion_error is None
+    mock_session.exec.assert_called_once()
+    mock_session.add.assert_not_called()
+    mock_session.commit.assert_not_called()
+
+
+# =============================================================================
+# claim_file_for_conversion tests
+# =============================================================================
+
+
+@pytest.mark.asyncio
+async def test_claim_file_for_conversion_claims_pending_file() -> None:
+    """Claiming a pending file flips it to CONVERTING and reports success."""
+    from uuid import uuid4
+
+    fm = FileManager()
+    file_id = uuid4()
+
+    mock_file = Mock()
+    mock_file.status = FileStatus.PENDING_CONVERSION
+
+    mock_session = AsyncMock()
+    mock_session.add = Mock()
+    mock_result = Mock()
+    mock_result.one_or_none.return_value = mock_file
+    mock_session.exec.return_value = mock_result
+
+    assert await fm.claim_file_for_conversion(file_id, mock_session) is True
+    assert mock_file.status == FileStatus.CONVERTING
+    mock_session.exec.assert_called_once()
+    mock_session.add.assert_called_once_with(mock_file)
+    mock_session.commit.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_claim_file_for_conversion_returns_false_for_unclaimed_file() -> None:
+    """Claiming a file not in PENDING_CONVERSION state reports failure."""
+    from uuid import uuid4
+
+    fm = FileManager()
+    file_id = uuid4()
+
+    mock_file = Mock()
+    mock_file.status = FileStatus.CONVERTING
+
+    mock_session = AsyncMock()
+    mock_result = Mock()
+    mock_result.one_or_none.return_value = mock_file
+    mock_session.exec.return_value = mock_result
+
+    assert await fm.claim_file_for_conversion(file_id, mock_session) is False
+    assert mock_file.status == FileStatus.CONVERTING
+    mock_session.add.assert_not_called()
+    mock_session.commit.assert_called_once()
 
 
 # =============================================================================
