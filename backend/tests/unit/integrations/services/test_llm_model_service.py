@@ -3,11 +3,13 @@
 Covers:
 - get_model: success, not found
 - list_models: filtered by integration_id, empty list
-- update_model: enable/disable, not found
+- update_model: enable/disable, not found, set-default vs concurrent disable
 - bulk_update_models: success, partial match, empty
 """
 
 from datetime import datetime
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
@@ -458,3 +460,88 @@ class TestBulkUpdateModels:
         await test_db_session.refresh(model)
         assert model.enabled is True
         assert model.is_default is False
+
+
+# ---------------------------------------------------------------------------
+# update_model: set-default racing a concurrent bulk disable
+# ---------------------------------------------------------------------------
+
+
+class TestUpdateModelSetDefaultRace:
+    """Set-default must not survive a disable that lands after the enabled check.
+
+    ``update_model`` validates ``enabled`` on a row it read earlier. A bulk
+    disable can commit between that read and the default write, which used to
+    leave the row disabled but flagged as default. The default write is guarded
+    on the row still being enabled at write time, so a disable that wins the
+    race makes the request fail and rolls the partial write back.
+
+    These tests use a mocked session so the race outcome can be forced
+    deterministically without a database.
+    """
+
+    @staticmethod
+    def _mock_service(model: LLMModel, exec_results: list[Any]) -> tuple[AsyncMock, LLMModelService]:
+        """Build a service over a mocked session whose exec yields the given results."""
+        session = AsyncMock()
+        session.get = AsyncMock(return_value=model)
+        session.exec = AsyncMock(side_effect=exec_results)
+        service = LLMModelService(session, MagicMock())
+        return session, service
+
+    @pytest.mark.asyncio
+    async def test_set_default_rejected_when_disable_lands_after_read(self) -> None:
+        """A disable committed between read and write makes set-default fail and roll back."""
+        integration_id = uuid4()
+        model = LLMModel(integration_id=integration_id, model_id="gpt-4o", name="GPT-4o", enabled=True)
+
+        clear_result = MagicMock()
+        clear_result.rowcount = 1
+        guarded_result = MagicMock()
+        guarded_result.rowcount = 0  # concurrent disable already flipped the row
+        session, service = self._mock_service(model, [clear_result, guarded_result])
+
+        with pytest.raises(SafeValueError, match="Cannot set a disabled model as default"):
+            await service.update_model(integration_id, model.id, LLMModelUpdate(is_default=True))
+
+        assert session.exec.await_count == 2
+        guarded_stmt = session.exec.await_args_list[1].args[0]
+        assert "enabled" in str(guarded_stmt.compile())
+        session.rollback.assert_awaited_once()
+        session.commit.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_set_default_succeeds_when_model_stays_enabled(self) -> None:
+        """The guarded default write passes through when the row is still enabled."""
+        integration_id = uuid4()
+        model = LLMModel(integration_id=integration_id, model_id="gpt-4o", name="GPT-4o", enabled=True)
+
+        clear_result = MagicMock()
+        clear_result.rowcount = 1
+        guarded_result = MagicMock()
+        guarded_result.rowcount = 1  # row still enabled at write time
+        session, service = self._mock_service(model, [clear_result, guarded_result])
+
+        result = await service.update_model(integration_id, model.id, LLMModelUpdate(is_default=True))
+
+        assert session.exec.await_count == 2
+        session.rollback.assert_not_awaited()
+        assert result.is_default is True
+        assert result.enabled is True
+
+    @pytest.mark.asyncio
+    async def test_enable_and_set_default_skips_guarded_write(self) -> None:
+        """Enabling and setting default in one request needs no guard: the request itself enables the row."""
+        integration_id = uuid4()
+        model = LLMModel(integration_id=integration_id, model_id="gpt-4o", name="GPT-4o", enabled=False)
+
+        clear_result = MagicMock()
+        clear_result.rowcount = 1
+        session, service = self._mock_service(model, [clear_result])
+
+        result = await service.update_model(integration_id, model.id, LLMModelUpdate(enabled=True, is_default=True))
+
+        assert session.exec.await_count == 1
+        session.rollback.assert_not_awaited()
+        assert result.enabled is True
+        assert result.is_default is True

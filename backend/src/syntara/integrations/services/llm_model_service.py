@@ -101,6 +101,27 @@ class LLMModelService(BaseService):
                 integration_id=str(integration_id),
                 new_default_model_id=str(model_id),
             )
+            if data.enabled is not True:
+                # The enabled check above used a read that can be stale by the
+                # time this transaction writes: a concurrent bulk disable may
+                # have flipped the row in between. Guard the default write on
+                # the row still being enabled; a disable that wins the race
+                # makes this a no-op, so roll the partial changes back and
+                # reject the request. Requests that enable the model
+                # themselves need no guard — they set enabled too.
+                result = await self.session.exec(
+                    update(LLMModel)
+                    .where(
+                        col(LLMModel.id) == model_id,
+                        LLMModel.integration_id == integration_id,  # type: ignore[arg-type]
+                        col(LLMModel.enabled).is_(True),
+                    )
+                    .values(is_default=True)
+                )
+                if result.rowcount == 0:
+                    await self.session.rollback()
+                    msg = "Cannot set a disabled model as default"
+                    raise SafeValueError(msg)
         elif data.is_default is False and model.is_default is True:
             logger.warning(
                 "Unsetting default model — integration will have no default",
