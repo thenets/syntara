@@ -1,5 +1,7 @@
 """Tests for execute_http_request_activity and its auth helpers."""
 
+import asyncio
+import time
 from collections.abc import Generator
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -13,6 +15,7 @@ from syntara.workflow_runtime.engines.temporal.activities.http_request_activity 
     _resolve_httpx_params,
     execute_http_request_activity,
 )
+from syntara.workflow_runtime.engines.temporal.constants import ENGINE_TIMEOUT_SECONDS_KEY
 
 
 @pytest.fixture(autouse=True)
@@ -303,6 +306,51 @@ class TestExecuteHttpRequestActivityFailures:
         ):
             await execute_http_request_activity(VALID_CONFIG, None)
         assert exc_info.value.non_retryable is True, f"HTTP {status_code} should be non-retryable"
+
+
+class TestWholeRequestTimeout:
+    """The node timeout must bound the whole request, not each socket read."""
+
+    @pytest.mark.asyncio
+    async def test_trickling_response_fails_within_node_timeout(self) -> None:
+        """A trickling response must fail the node non-retryably inside its timeout.
+
+        Every read lands far under the per-read timeout, but the full body takes
+        well past the node timeout, so the request must be cancelled, not drained,
+        and never re-sent for any HTTP method.
+        """
+        node_timeout = 1
+        per_chunk_delay = 0.25
+        chunks = 8  # total body time ~2s: double the node timeout
+
+        async def _trickling_request(**_kwargs: object) -> MagicMock:
+            for _ in range(chunks):
+                await asyncio.sleep(per_chunk_delay)
+            return _mock_response(200, json_body={"ok": True})
+
+        mock_request = AsyncMock(side_effect=_trickling_request)
+        config = {
+            "method": "POST",
+            "url": "https://example.com/api",
+            "body": {"key": "value"},
+            ENGINE_TIMEOUT_SECONDS_KEY: node_timeout,
+        }
+        with (
+            patch(_PATCH_GETADDRINFO, return_value=_mock_getaddrinfo("93.184.216.34")),
+            patch("httpx.AsyncClient.request", mock_request),
+            pytest.raises(ApplicationError) as exc_info,
+        ):
+            started = time.monotonic()
+            await execute_http_request_activity(config, None)
+        elapsed = time.monotonic() - started
+
+        assert exc_info.value.type == "TimeoutError"
+        assert exc_info.value.non_retryable is True
+        # One attempt only: the non-retryable failure means a non-idempotent
+        # POST is not duplicated by activity retries.
+        assert mock_request.call_count == 1
+        # Fails inside the node timeout rather than draining the full body.
+        assert elapsed < node_timeout + per_chunk_delay
 
 
 class TestExecuteHttpRequestActivityAuth:
