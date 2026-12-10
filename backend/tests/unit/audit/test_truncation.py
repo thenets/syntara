@@ -216,6 +216,20 @@ class TestEnforcePayloadLimit:
         # The tiny value should remain unchanged (it was skipped, not corrupted)
         assert result.function_args["tiny"] == tiny_value
 
+    def test_non_ascii_payload_keeps_original_content(self) -> None:
+        """A non-ASCII-heavy payload over the limit keeps content plus the marker, like ASCII."""
+        large_value = "é" * 6000  # 12,000 UTF-8 bytes, over the default limit
+        data = AuditContextData(data_type="test", function_args={"payload": large_value})
+        result = enforce_payload_limit(data, max_bytes=DEFAULT_MAX_PAYLOAD_BYTES)
+
+        truncated = result.function_args["payload"]
+        assert truncated.endswith("...<truncated>")
+        # Original characters survive instead of collapsing to the bare marker
+        assert truncated[:64] == "é" * 64
+        # The final event fits the budget measured in raw UTF-8 bytes
+        serialized = len(json.dumps(result.model_dump(), ensure_ascii=False, default=str).encode())
+        assert serialized <= DEFAULT_MAX_PAYLOAD_BYTES
+
     def test_returns_new_instance(self) -> None:
         """Truncation returns a new model instance, not the original."""
         large_value = "x" * 20_000
