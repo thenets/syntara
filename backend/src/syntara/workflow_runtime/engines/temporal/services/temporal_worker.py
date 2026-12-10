@@ -97,6 +97,7 @@ class TemporalWorkerService:
         self.client: Client | None = None
         self.worker: Worker | None = None
         self._worker_task: asyncio.Task[None] | None = None
+        self._worker_failed = asyncio.Event()
         self._cluster_reconciliation_worker: PeriodicWorker | None = None
         self._cancellation_reconciliation_worker: PeriodicWorker | None = None
         self.activity_sync_service: ActivitySyncService | None = None
@@ -107,6 +108,37 @@ class TemporalWorkerService:
         config["max_concurrent_workflow_tasks"] = self.max_concurrent_workflow_tasks
         config["max_concurrent_activities"] = self.max_concurrent_activities
         return config
+
+    @property
+    def worker_failed(self) -> bool:
+        """Whether the worker's polling task terminated before cancellation."""
+        return self._worker_failed.is_set()
+
+    async def wait_until_failed(self) -> None:
+        """Wait until the worker's polling task stops on its own.
+
+        The polling task is expected to run until ``stop()`` cancels it. If it
+        dies early the process can no longer process any work, so this
+        coroutine returns and the process lifecycle can exit instead of idling.
+        """
+        await self._worker_failed.wait()
+
+    def _handle_worker_task_done(self, task: asyncio.Task[None]) -> None:
+        """Record and log an unexpected end of the background polling task.
+
+        Without this, a crashed poller leaves the process running without
+        processing any work, while container health checks that only inspect
+        the process command line keep reporting it healthy.
+        """
+        if task.cancelled():
+            # Normal shutdown: stop() cancelled the task.
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.error("temporal_worker_task_failed", task_queue=self.task_queue, exc_info=exc)
+        else:
+            logger.error("temporal_worker_task_stopped", task_queue=self.task_queue)
+        self._worker_failed.set()
 
     async def start(self) -> None:
         """Start the Temporal worker.
@@ -192,8 +224,10 @@ class TemporalWorkerService:
                 max_concurrent_activities=self.max_concurrent_activities,
             )
 
-            # Start worker in background task
+            # Start worker in background task; observe unexpected termination
+            # so a dead poller fails the process instead of idling silently.
             self._worker_task = asyncio.create_task(self.worker.run())
+            self._worker_task.add_done_callback(self._handle_worker_task_done)
             self._cluster_reconciliation_worker = get_cluster_reconciliation_worker()
             self._cluster_reconciliation_worker.start()
             self._cancellation_reconciliation_worker = get_cancellation_reconciliation_worker()
@@ -236,6 +270,14 @@ class TemporalWorkerService:
                 await self._worker_task
             except asyncio.CancelledError:
                 logger.info("Worker task cancelled successfully")
+            except Exception:
+                if self._worker_failed.is_set():
+                    # The done callback already logged this failure and the
+                    # process lifecycle is exiting because of it; re-raising
+                    # here would only mask that failure exit.
+                    logger.debug("Worker task exception already reported by done callback")
+                else:
+                    raise
 
             self._worker_task = None
 

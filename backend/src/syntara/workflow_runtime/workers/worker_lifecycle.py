@@ -79,7 +79,21 @@ async def run_worker(start_fn: StartFn, *, worker_name: str) -> None:
         worker_service = await start_fn()
         logger.info("Temporal worker started successfully", worker=worker_name)
 
-        await shutdown_event.wait()
+        # Wait for a shutdown signal or for the worker's polling task to die
+        # on its own. A dead poller must fail the process: it would otherwise
+        # idle without processing any work while container health checks that
+        # only inspect the process command line keep reporting it healthy.
+        shutdown_waiter = asyncio.create_task(shutdown_event.wait())
+        worker_failure_waiter = asyncio.create_task(worker_service.wait_until_failed())
+        try:
+            await asyncio.wait({shutdown_waiter, worker_failure_waiter}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            shutdown_waiter.cancel()
+            worker_failure_waiter.cancel()
+
+        if not shutdown_event.is_set():
+            logger.error("Temporal worker polling task stopped on its own, exiting", worker=worker_name)
+            sys.exit(1)
 
     except Exception:
         logger.exception("Failed to start Temporal worker", worker=worker_name)
