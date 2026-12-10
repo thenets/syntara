@@ -130,6 +130,45 @@ async def test_on_idle_called_when_xread_returns_empty() -> None:
             assert idle_calls == 2
 
 
+async def test_on_idle_stop_request_ends_stream_gracefully() -> None:
+    """Test that on_idle returning True stops the read loop without error."""
+    with patch("syntara.core.cache.base.redis.Redis") as mock_redis:
+        mock_client = AsyncMock()
+        call_count = 0
+
+        async def xread_side_effect(*_a: object, **_kw: object) -> list[object]:
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                return [
+                    [
+                        "test:stream",
+                        [["1-0", {"data": '{"event_type":"delta","data":{"delta":"word"}}'}]],
+                    ]
+                ]
+            if call_count == 2:
+                # Stream went quiet; a third XREAD means the stop request was ignored.
+                return []
+            msg = "read loop did not stop after on_idle requested stop"
+            raise AssertionError(msg)
+
+        mock_client.xread = AsyncMock(side_effect=xread_side_effect)
+        mock_redis.return_value = mock_client
+
+        async def on_idle_stops() -> bool:
+            return True
+
+        async with StreamClient() as client:
+            events = []
+            async for event in client.events("test:stream", start_id="0-0", on_idle=on_idle_stops):
+                events.append(event)
+
+            # Stream ended gracefully after the first quiet block.
+            assert len(events) == 1
+            assert events[0]["data"]["delta"] == "word"
+            assert call_count == 2
+
+
 async def test_on_idle_exception_stops_stream() -> None:
     """Test that an exception raised by on_idle aborts the event stream."""
     with patch("syntara.core.cache.base.redis.Redis") as mock_redis:
