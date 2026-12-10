@@ -275,6 +275,34 @@ class StreamClient(BaseRedisClient):
         # Default to beginning
         return "0-0"
 
+    async def _resolve_head_position(self, stream_id: str) -> str:
+        """Resolve the ``$`` marker to the concrete current head of the stream.
+
+        XREAD re-resolves ``$`` to the stream head on every call, so events
+        published while the reader is between calls (block timeout, idle
+        callback) fall behind the next resolution and are never returned.
+        Pinning the head once up front keeps the only-new-events semantics
+        while closing that gap: XREAD returns entries strictly after the
+        resolved id, so everything published from connect time on is
+        delivered. A stream that does not exist yet pins to ``0-0`` so
+        entries are not missed while it is created.
+
+        Args:
+            stream_id: The stream identifier to inspect
+
+        Returns:
+            The concrete stream id to read after ("0-0" for a stream that
+            does not exist yet)
+
+        Raises:
+            RedisConnectionError: If connection to cache fails
+            ResponseError: If stream info operation fails (other than non-existence)
+
+        """
+        head = await self.info(stream_id)
+        # info() returns a loose dict; cast so mypy sees a str like publish() does.
+        return str(head["last_event_id"] or "0-0")
+
     def _process_event_batch(
         self,
         stream_id: str,
@@ -511,6 +539,10 @@ class StreamClient(BaseRedisClient):
 
         # Determine starting position
         current_id = await self._determine_start_position(stream_id, start_id, replay)
+
+        # Pin the "$" marker to the concrete head before the live read starts
+        if current_id == "$":
+            current_id = await self._resolve_head_position(stream_id)
 
         # Read and yield events from stream
         async for event in self._read_event_stream(stream_id, current_id, should_stop, block_ms, count, on_idle):

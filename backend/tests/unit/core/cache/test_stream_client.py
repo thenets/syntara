@@ -8,6 +8,7 @@ Simplified test suite focusing on:
 """
 
 import json
+from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -181,6 +182,82 @@ async def test_events_replay_empty_stream() -> None:
             call_args = mock_client.xread.call_args_list[0]
             assert call_args[0][0]["test_stream"] == "0-0"
             assert len(events) == 1
+
+
+def _entry_id(event_id: str) -> tuple[int, int]:
+    """Parse a stream entry id ("1234567890-6") into a comparable tuple."""
+    ms, seq = event_id.split("-")
+    return (int(ms), int(seq))
+
+
+class _AbortLiveReadError(Exception):
+    """Sentinel raised to stop the read loop once the test has its answer."""
+
+
+async def test_events_dollar_start_receives_events_published_between_reads() -> None:
+    """Events published while a "$" reader is between XREAD calls are not lost.
+
+    The "$" marker only matches events added after each individual XREAD call
+    starts. An event published while the reader is between calls (idle
+    callback, block timeout) is in the past of the next "$" XREAD and would be
+    silently skipped. The head must be pinned to a concrete id once at the
+    start of the live read, so the next XREAD returns everything published
+    after connect time.
+    """
+    mock_client = AsyncMock()
+    mock_client.xinfo_stream = AsyncMock(
+        return_value={
+            "length": 5,
+            "last-generated-id": "1234567890-5",
+            "first-entry": ["1234567890-0", {"data": "..."}],
+        }
+    )
+
+    published: list[tuple[str, dict[str, str]]] = []
+    idle_calls = 0
+
+    async def fake_xread(streams: dict[str, str], **_kwargs: int) -> list[tuple[str, list[tuple[str, dict[str, str]]]]]:
+        requested = streams["test_stream"]
+        if requested == "$":
+            # Redis semantics: "$" returns only events added after this call
+            # starts, so everything published before it is invisible.
+            return []
+        entries = [entry for entry in published if _entry_id(entry[0]) > _entry_id(requested)]
+        if not entries:
+            return []
+        return [("test_stream", entries)]
+
+    async def on_idle() -> None:
+        nonlocal idle_calls
+        idle_calls += 1
+        if idle_calls == 1:
+            # The event lands while the reader is between XREAD calls.
+            published.append(("1234567890-6", {"data": json.dumps({"seq": 1})}))
+            return
+        # A "$" reader never sees the event: stop waiting for it.
+        raise _AbortLiveReadError
+
+    mock_client.xread = AsyncMock(side_effect=fake_xread)
+
+    with patch("syntara.core.cache.base.redis.Redis", return_value=mock_client):
+        async with StreamClient() as client:
+            received: list[dict[str, Any]] = []
+            try:
+                async for event in client.events(
+                    "test_stream", start_id="$", should_stop=lambda _e: True, on_idle=on_idle
+                ):
+                    received.append(event)
+            except _AbortLiveReadError:
+                pass
+
+    # The event published between reads must have been delivered.
+    assert len(received) == 1
+    assert received[0]["seq"] == 1
+    assert received[0]["event_id"] == "1234567890-6"
+
+    # The live read must have started XREAD from a concrete id, not "$".
+    first_call = mock_client.xread.call_args_list[0]
+    assert first_call.args[0] == {"test_stream": "1234567890-5"}
 
 
 async def test_publish_input_validation() -> None:
