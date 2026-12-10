@@ -6,8 +6,9 @@ from uuid import UUID
 
 import structlog
 from sqlalchemy import event, inspect, text
+from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-from sqlalchemy.orm import Query, Session
+from sqlalchemy.orm import Query, Session, SessionTransaction
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from syntara.core.config.base import get_settings
@@ -53,6 +54,11 @@ def register_sqlalchemy_events() -> None:
     Attaches before_flush listeners for:
     - Audit context propagation (Postgres session variables)
     - Auto-creation of Principal rows for principal subtypes
+
+    Attaches an after_begin listener that propagates the audit context when
+    a database transaction starts, so audit triggers also see the acting
+    principal for statements that never trigger an ORM flush (Core
+    ``sa_update``/``sa_delete`` and database-level cascade deletes).
     """
     from syntara.core.models.base.base_resource import touch_audit_metadata_before_flush  # noqa: PLC0415
     from syntara.core.models.principal import _before_flush  # noqa: PLC0415
@@ -62,24 +68,22 @@ def register_sqlalchemy_events() -> None:
     # Register each handler only if not already registered (idempotency)
     if not event.contains(target, "before_flush", set_audit_context):
         event.listen(target, "before_flush", set_audit_context)
+    if not event.contains(target, "after_begin", set_audit_context_on_begin):
+        event.listen(target, "after_begin", set_audit_context_on_begin)
     if not event.contains(target, "before_flush", touch_audit_metadata_before_flush):
         event.listen(target, "before_flush", touch_audit_metadata_before_flush)
     if not event.contains(target, "before_flush", _before_flush):
         event.listen(target, "before_flush", _before_flush)
 
 
-def apply_audit_context(session: Session) -> None:
-    """Set transaction-scoped Postgres variables for audit triggers.
+def _audit_context_statements() -> list[str]:
+    """Build transaction-scoped SET LOCAL commands for the current audit context.
 
     Reads actor and workflow context from ContextVars (set by middleware or
-    ``actor_context``) and propagates them to Postgres as session variables.
+    ``actor_context``) and returns the ``SET LOCAL`` statements that
+    propagate them to Postgres as session variables for audit triggers.
 
-    Called automatically from the ORM ``before_flush`` hook. Callers that issue
-    Core/raw SQL DML (which bypasses ``before_flush``) must invoke this before
-    the mutating statement so audit triggers see the acting principal.
-
-    Variables are transaction-scoped via SET LOCAL and automatically
-    cleared on COMMIT or ROLLBACK.
+    Returns an empty list when no context is set.
 
     Note: SET LOCAL does not support bind parameters, so values are
     directly interpolated. String values are escaped by doubling single
@@ -100,36 +104,73 @@ def apply_audit_context(session: Session) -> None:
 
     # Build SET LOCAL commands with proper string escaping
     # UUIDs are validated format, strings escape single quotes by doubling them
+    statements: list[str] = []
     if actor and actor.actor_id:
-        session.execute(text(f"SET LOCAL app.actor_id = '{actor.actor_id}'"))
+        statements.append(f"SET LOCAL app.actor_id = '{actor.actor_id}'")
     if actor and actor.actor_username:
         # Defense-in-depth: cap username length before SQL interpolation
         capped_username = actor.actor_username[: FieldLimits.NAME_MAX_LENGTH]
         escaped_username = capped_username.replace("'", "''")
-        session.execute(text(f"SET LOCAL app.actor_username = '{escaped_username}'"))
+        statements.append(f"SET LOCAL app.actor_username = '{escaped_username}'")
     if actor and actor.actor_type:
-        session.execute(text(f"SET LOCAL app.actor_type = '{actor.actor_type.value}'"))
+        statements.append(f"SET LOCAL app.actor_type = '{actor.actor_type.value}'")
     if workflow_id:
         try:
             uuid_str = str(UUID(str(workflow_id)))
-            session.execute(text(f"SET LOCAL app.workflow_id = '{uuid_str}'"))
+            statements.append(f"SET LOCAL app.workflow_id = '{uuid_str}'")
         except (TypeError, ValueError):
             logger.warning("Unable to set workflow_id in Postgres session. Invalid UUID.")
     if execution_id:
         try:
             uuid_str = str(UUID(str(execution_id)))
-            session.execute(text(f"SET LOCAL app.execution_id = '{uuid_str}'"))
+            statements.append(f"SET LOCAL app.execution_id = '{uuid_str}'")
         except (TypeError, ValueError):
             logger.warning("Unable to set execution_id in Postgres session. Invalid UUID.")
     if activity_id:
         # Escape single quotes in activity_id (PostgreSQL string literal escaping)
         escaped_activity_id = activity_id.replace("'", "''")
-        session.execute(text(f"SET LOCAL app.activity_id = '{escaped_activity_id}'"))
+        statements.append(f"SET LOCAL app.activity_id = '{escaped_activity_id}'")
+    return statements
+
+
+def apply_audit_context(session: Session) -> None:
+    """Set transaction-scoped Postgres variables for audit triggers.
+
+    Reads actor and workflow context from ContextVars (set by middleware or
+    ``actor_context``) and propagates them to Postgres as session variables.
+
+    Called automatically from the ORM ``before_flush`` hook and the
+    ``after_begin`` transaction hook. Callers that issue Core/raw SQL DML
+    (which bypasses ``before_flush``) can invoke this before the mutating
+    statement so audit triggers see the acting principal even when the
+    transaction began before the context was established.
+
+    Variables are transaction-scoped via SET LOCAL and automatically
+    cleared on COMMIT or ROLLBACK.
+    """
+    for statement in _audit_context_statements():
+        session.execute(text(statement))
 
 
 def set_audit_context(session: Session, _flush_context: object, _instances: object) -> None:
     """SQLAlchemy ``before_flush`` adapter for :func:`apply_audit_context`."""
     apply_audit_context(session)
+
+
+def set_audit_context_on_begin(_session: Session, _transaction: SessionTransaction, connection: Connection) -> None:
+    """SQLAlchemy ``after_begin`` handler propagating the audit context to a new transaction.
+
+    Statements that never cause an ORM flush — Core ``sa_update``/``sa_delete``
+    DML and database-level cascade deletes — still fire audit triggers, but
+    the ``before_flush`` hook never runs for them. Binding the audit context
+    when the transaction starts makes every statement in that transaction see
+    the acting principal, not only ORM flushes.
+
+    ``SET LOCAL`` is transaction-scoped and cleared on COMMIT or ROLLBACK, so
+    pooled connections carry no stale context across checkouts.
+    """
+    for statement in _audit_context_statements():
+        connection.execute(text(statement))
 
 
 async def get_db() -> AsyncGenerator[AsyncSession, None]:
