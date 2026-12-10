@@ -1375,6 +1375,8 @@ class TestExecutionStatusUpdates:
         execution.completed_at = None
         execution.error_details = None
         execution.activities = []
+        execution.trigger_type = None
+        execution.trigger_node_id = None
         return execution
 
     def _create_workflow_event(
@@ -1437,6 +1439,73 @@ class TestExecutionStatusUpdates:
         assert execution.status == ExecutionStatus.RUNNING
         assert execution.last_processed_event_id == 5
         mock_session.commit.assert_awaited_once()
+
+    def _mock_session_for_execution(self, execution: Mock) -> Mock:
+        """Create a mock session that returns the given execution on lookup."""
+        mock_result = Mock()
+        mock_result.one_or_none.return_value = execution
+        mock_session = Mock()
+        mock_session.exec = AsyncMock(return_value=mock_result)
+        mock_session.commit = AsyncMock()
+        mock_session.rollback = AsyncMock()
+        mock_session.__aenter__ = AsyncMock(return_value=mock_session)
+        mock_session.__aexit__ = AsyncMock(return_value=None)
+        self.mock_session_factory.return_value = mock_session
+        return mock_session
+
+    @pytest.mark.asyncio
+    async def test_update_execution_to_running_uses_stored_trigger_type(self) -> None:
+        """The start event reports the trigger stored on the execution, not the first defined one."""
+        execution = self._create_mock_execution(self.execution_id, status="PENDING")
+        execution.trigger_type = "webhook_trigger"
+        execution.trigger_node_id = "webhook-1"
+
+        self._mock_session_for_execution(execution)
+
+        event = self._create_workflow_event(EventType.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED, event_id=5)
+        metadata = create_test_metadata(
+            execution_id=self.execution_id,
+            activity_definitions_map={
+                "manual-1": {"type": "manual_trigger"},
+                "webhook-1": {"type": "webhook_trigger"},
+            },
+        )
+
+        with patch(
+            "syntara.workflow_runtime.engines.temporal.services.activity_sync_service.AuditEventDispatcher"
+        ) as mock_dispatcher:
+            await self.service._update_execution_to_running(metadata, event)
+
+        mock_dispatcher.dispatch.assert_called_once()
+        start_event = mock_dispatcher.dispatch.call_args.args[0]
+        assert start_event.trigger_type == ActivityName.WEBHOOK_TRIGGER
+
+    @pytest.mark.asyncio
+    async def test_update_execution_to_running_resolves_trigger_type_from_trigger_node_id(self) -> None:
+        """Without a stored trigger type, resolve it from the execution's trigger node."""
+        execution = self._create_mock_execution(self.execution_id, status="PENDING")
+        execution.trigger_type = None
+        execution.trigger_node_id = "webhook-1"
+
+        self._mock_session_for_execution(execution)
+
+        event = self._create_workflow_event(EventType.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED, event_id=5)
+        metadata = create_test_metadata(
+            execution_id=self.execution_id,
+            activity_definitions_map={
+                "manual-1": {"type": "manual_trigger"},
+                "webhook-1": {"type": "webhook_trigger"},
+            },
+        )
+
+        with patch(
+            "syntara.workflow_runtime.engines.temporal.services.activity_sync_service.AuditEventDispatcher"
+        ) as mock_dispatcher:
+            await self.service._update_execution_to_running(metadata, event)
+
+        mock_dispatcher.dispatch.assert_called_once()
+        start_event = mock_dispatcher.dispatch.call_args.args[0]
+        assert start_event.trigger_type == ActivityName.WEBHOOK_TRIGGER
 
     @pytest.mark.asyncio
     async def test_update_execution_to_running_skips_if_already_running(self) -> None:

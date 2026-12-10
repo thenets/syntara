@@ -21,7 +21,7 @@ from temporalio.exceptions import TemporalError
 
 from syntara.audit.dispatcher import AuditEventDispatcher
 from syntara.execution_plane.utils import execution_plane_work_item_id
-from syntara.workflow_core.models import NodeType
+from syntara.workflow_core.models import ActivityName, NodeType
 from syntara.workflow_runtime.engines.temporal.services.activity_execution_state import ActivityExecutionStateMixin
 from syntara.workflow_runtime.engines.temporal.services.activity_execution_sync import ActivityExecutionSyncMixin
 from syntara.workflow_runtime.engines.temporal.services.activity_execution_synchronizer import (
@@ -169,6 +169,27 @@ class ActivitySyncService(
         """Dispatch an audit event through the façade-owned integration seam."""
         AuditEventDispatcher.dispatch(event)
 
+    @staticmethod
+    def _resolve_execution_trigger_activity_type(
+        execution: Execution,
+        activity_definitions_map: dict[str, dict[str, Any]],
+    ) -> ActivityName | None:
+        """Resolve the trigger that actually started the execution.
+
+        The definitions map alone cannot tell which trigger fired when a
+        workflow defines several trigger nodes, so prefer the trigger recorded
+        on the execution record. Fall back to the first trigger in the map for
+        executions that carry no stored trigger (started via the default
+        first trigger).
+        """
+        if execution.trigger_type in ActivitySyncService._TRIGGER_ACTIVITY_TYPES:
+            return ActivityName(execution.trigger_type)
+        if execution.trigger_node_id:
+            node_type = activity_definitions_map.get(execution.trigger_node_id, {}).get("type")
+            if node_type in ActivitySyncService._TRIGGER_ACTIVITY_TYPES:
+                return ActivityName(node_type)
+        return ActivitySyncService._extract_trigger_activity_type(activity_definitions_map)
+
     async def _publish_snapshot(
         self,
         execution_or_id: UUID | Execution,
@@ -265,7 +286,9 @@ class ActivitySyncService(
                     )
 
                     # Dispatch workflow-start domain event through audit framework
-                    trigger_activity_type = self._extract_trigger_activity_type(metadata.activity_definitions_map)
+                    trigger_activity_type = self._resolve_execution_trigger_activity_type(
+                        execution, metadata.activity_definitions_map
+                    )
                     workflow_name = metadata.workflow_name
                     if not workflow_name:
                         workflow_name = "unknown"
