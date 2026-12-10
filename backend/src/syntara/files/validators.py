@@ -7,6 +7,7 @@ This module provides validation functions for file uploads including:
 """
 
 import os
+from pathlib import Path
 from typing import Protocol, cast
 
 import magic
@@ -177,6 +178,17 @@ def validate_mime_type_from_bytes(
 
     # Detect MIME type using python-magic
     mime_type = str(magic.from_buffer(file_content, mime=True))
+
+    # libmagic never reports text/markdown; Markdown content is detected as
+    # text/plain. Refine from the filename extension so Markdown uploads are
+    # stored as text/markdown and converted by the pass-through converter
+    # instead of the plain-text converter, which escapes markdown syntax.
+    if (
+        mime_type == "text/plain"
+        and "text/markdown" in allowed_mime_types
+        and Path(filename).suffix.lower() in {".md", ".markdown"}
+    ):
+        mime_type = "text/markdown"
 
     if mime_type not in allowed_mime_types:
         msg = (
