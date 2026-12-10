@@ -1,5 +1,6 @@
 """HTTP request activity for v2 workflows."""
 
+import asyncio
 import base64
 import json
 import time
@@ -177,15 +178,20 @@ async def execute_http_request_activity(
 
     try:
         async with httpx.AsyncClient(follow_redirects=False) as client:
-            response = await client.request(
-                method=config.method.value,
-                url=request_url,
-                headers=headers,
-                params=request_params,
-                json=config.body if isinstance(config.body, dict) else None,
-                content=config.body if isinstance(config.body, str) else None,
-                timeout=float(timeout_seconds),
-            )
+            # httpx applies its timeout per socket operation, so a response that
+            # trickles in never triggers it; bound the whole request so the node
+            # fails (non-retryably, via the handler below) inside its timeout
+            # instead of running to the worker-level start-to-close ceiling.
+            async with asyncio.timeout(timeout_seconds):
+                response = await client.request(
+                    method=config.method.value,
+                    url=request_url,
+                    headers=headers,
+                    params=request_params,
+                    json=config.body if isinstance(config.body, dict) else None,
+                    content=config.body if isinstance(config.body, str) else None,
+                    timeout=float(timeout_seconds),
+                )
 
         elapsed = time.time() - start_time
 
