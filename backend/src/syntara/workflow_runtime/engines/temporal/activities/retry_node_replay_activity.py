@@ -17,7 +17,7 @@ import json
 from typing import TYPE_CHECKING, Any
 
 import structlog
-from sqlmodel import col, or_, select
+from sqlmodel import and_, col, or_, select
 from temporalio import activity, workflow
 
 from syntara.workflow_runtime.engines.temporal.constants import RESTORABLE_SOURCE_STATUSES
@@ -35,6 +35,7 @@ with workflow.unsafe.imports_passed_through():
         join_loop_iteration_id,
         legacy_loop_iteration_id,
         loop_iteration_id_aliases,
+        loop_iteration_path,
         strip_loop_iteration_suffixes,
     )
     from syntara.workflows.models.activity_execution import ActivityExecution, ActivityStatus
@@ -48,6 +49,34 @@ def _result_digest(value: Any) -> str | None:  # noqa: ANN401
         return None
     serialized = json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
+def _is_first_occurrence_path(iteration_path: list[int]) -> bool:
+    """Return True when the path is a node's first occurrence in the run.
+
+    Loops never skip index zero, so the first time a node runs inside nested
+    loops, every enclosing loop is at index zero.
+    """
+    return bool(iteration_path) and iteration_path == [0] * len(iteration_path)
+
+
+def _source_row_id_aliases(activity_id: str) -> tuple[str, ...]:
+    """Return every Temporal ID a source run's row may carry for this occurrence.
+
+    The canonical and legacy forms cover runs that already use per-iteration
+    IDs. A run from before those kept a node's first loop iteration on its bare
+    canvas record: iteration zero reused the canvas ID, and only later
+    iterations received the ``#iter-N`` composite key the legacy form matches.
+    A loop node's single logical row lived under the bare loop ID as well. So a
+    first occurrence also matches its bare canvas ID.
+    """
+    source_ids = loop_iteration_id_aliases(activity_id)
+    if not _is_first_occurrence_path(loop_iteration_path(activity_id)):
+        return source_ids
+    bare_id = strip_loop_iteration_suffixes(activity_id)
+    if bare_id and bare_id not in source_ids:
+        return (*source_ids, bare_id)
+    return source_ids
 
 
 @activity.defn(name="fetch_retry_converge_metadata")
@@ -206,7 +235,7 @@ async def replay_retry_node_activity(
         query = select(ActivityExecution).where(ActivityExecution.execution_id == source_execution_id)
         if wanted_activity_id is not None:
             query = query.where(
-                col(ActivityExecution.temporal_activity_id).in_(loop_iteration_id_aliases(wanted_activity_id)),
+                col(ActivityExecution.temporal_activity_id).in_(_source_row_id_aliases(wanted_activity_id)),
                 col(ActivityExecution.status).in_(RESTORABLE_SOURCE_STATUSES),
             )
         else:
@@ -407,6 +436,17 @@ async def probe_retry_loop_iteration(
             )
         )
     )
+    # A run from before per-iteration IDs stored a node's first loop iteration,
+    # and a nested loop's single logical row, under the bare canvas ID. Only a
+    # row the source run actually started counts as evidence: every node has a
+    # pristine record under its bare ID too, and one the run never scheduled
+    # must not pass as iteration evidence or a loop the source never entered
+    # would replay an iteration.
+    first_occurrence_ids = (
+        list(dict.fromkeys([*iterate_entry_node_ids, *child_loop_entry_ids]))
+        if _is_first_occurrence_path(iteration_path)
+        else []
+    )
     async for session in get_db():
         direct_conditions: list[ColumnElement[bool]] = [
             col(ActivityExecution.temporal_activity_id).in_(exact_activity_ids)
@@ -415,6 +455,13 @@ async def probe_retry_loop_iteration(
             col(ActivityExecution.temporal_activity_id).startswith(prefix, autoescape=True)
             for prefix in child_loop_prefixes
         )
+        if first_occurrence_ids:
+            direct_conditions.append(
+                and_(
+                    col(ActivityExecution.temporal_activity_id).in_(first_occurrence_ids),
+                    col(ActivityExecution.started_at).isnot(None),
+                )
+            )
         # This probe checks whether an iteration was reached, not whether its
         # entry activity finished. In-flight and cancelled rows are evidence too;
         # status filtering belongs to the separate state-restoration query.
