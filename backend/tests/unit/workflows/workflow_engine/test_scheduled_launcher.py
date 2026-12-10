@@ -3,13 +3,14 @@
 Covers:
 - execution_metadata populated with trigger_type, schedule_id, scheduled_at, triggered_at
 - Prometheus metrics recorded on success and failure
-- Timing captured from activity.info()
+- scheduled_at taken from the nominal fire time carried on the schedule-started
+  workflow ID (not the activity dispatch time)
 - Setup activity returns child workflow data without calling TemporalExecutionService
 """
 
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from temporalio.exceptions import ApplicationError
@@ -33,11 +34,13 @@ def _make_launcher() -> ScheduledExecutionLauncher:
 def _make_mock_activity_info(
     scheduled_time: datetime | None = None,
     started_time: datetime | None = None,
+    workflow_id: str = "",
 ) -> MagicMock:
     """Create a mock activity.info() return value."""
     info = MagicMock()
     info.scheduled_time = scheduled_time or datetime(2024, 1, 1, 9, 0, 0, tzinfo=UTC)
     info.started_time = started_time or datetime(2024, 1, 1, 9, 0, 5, tzinfo=UTC)
+    info.workflow_id = workflow_id
     return info
 
 
@@ -114,6 +117,113 @@ class TestExecutionMetadata:
         assert wf_meta["workflow_context"]["workflow"]["project_id"] == str(mock_workflow.project_id)
         assert wf_meta["workflow_context"]["workflow"]["name"] == "test-workflow"
         assert wf_meta["workflow_context"]["execution"]["mode"] == "scheduled"
+
+
+class TestNominalFireTime:
+    """The recorded scheduled_at must be the schedule's nominal fire time.
+
+    Temporal appends the nominal fire time of each fire to the
+    schedule-started workflow ID as an RFC3339 UTC suffix. Buffered or
+    caught-up fires are dispatched late, so the activity dispatch time must
+    not be recorded as the scheduled time.
+    """
+
+    @staticmethod
+    async def _run_launcher_with_info(
+        launcher: ScheduledExecutionLauncher,
+        workflow_id: UUID,
+        raw_workflow_id: str,
+        scheduled_time: datetime,
+        started_time: datetime,
+    ) -> tuple[AsyncMock, MagicMock]:
+        """Run the setup activity with a mocked activity context.
+
+        Returns the mocked _create_execution and the mocked metrics recorder.
+        """
+        mock_info = _make_mock_activity_info(
+            scheduled_time=scheduled_time,
+            started_time=started_time,
+            workflow_id=raw_workflow_id,
+        )
+        mock_recorder = MagicMock()
+
+        with (
+            patch("syntara.workflow_runtime.engines.temporal.scheduled_launcher.activity") as mock_activity,
+            patch(
+                "syntara.workflow_runtime.engines.temporal.scheduled_launcher.get_metrics_recorder",
+                return_value=mock_recorder,
+            ),
+            patch.object(launcher, "_create_execution", new_callable=AsyncMock) as mock_create,
+        ):
+            mock_activity.info.return_value = mock_info
+            mock_create.return_value = {"execution_id": "exec-1", "temporal_workflow_id": "tw-1"}
+
+            await launcher.run(str(workflow_id), "trigger_1")
+
+        return mock_create, mock_recorder
+
+    async def test_records_fire_time_suffix_as_scheduled_at(self) -> None:
+        """scheduled_at is the nominal fire time from the workflow ID, not the dispatch time."""
+        launcher = _make_launcher()
+        workflow_id = uuid4()
+        nominal_at = datetime(2024, 1, 1, 9, 0, 0, tzinfo=UTC)
+        # Buffered fire: dispatched long after the grid instant it belongs to.
+        dispatched_at = nominal_at + timedelta(minutes=2, seconds=30)
+        started_at = nominal_at + timedelta(minutes=2, seconds=32)
+
+        raw_workflow_id = f"sched-exec-{workflow_id}-trigger_1-{nominal_at:%Y-%m-%dT%H:%M:%SZ}"
+
+        mock_create, mock_recorder = await self._run_launcher_with_info(
+            launcher, workflow_id, raw_workflow_id, dispatched_at, started_at
+        )
+
+        # The nominal grid instant must be recorded, not the late dispatch time.
+        mock_create.assert_awaited_once()
+        assert mock_create.call_args[0][2] == nominal_at
+        assert mock_create.call_args[0][3] == started_at
+
+        # Latency must reflect the catch-up delay (triggered - nominal), not
+        # just the few seconds between activity scheduling and start.
+        calls = mock_recorder.record.call_args_list
+        assert len(calls) == 2
+        latency_call = calls[1]
+        assert latency_call[0][0] == MetricType.SCHEDULED_TRIGGER_LATENCY
+        expected_latency_ms = (started_at - nominal_at).total_seconds() * 1000
+        assert latency_call[1]["value"] == pytest.approx(expected_latency_ms)
+        assert expected_latency_ms > (started_at - dispatched_at).total_seconds() * 1000
+
+    async def test_falls_back_to_activity_dispatch_time_without_suffix(self) -> None:
+        """Manual launcher starts carry no fire-time suffix; use the activity dispatch time."""
+        launcher = _make_launcher()
+        workflow_id = uuid4()
+        dispatched_at = datetime(2024, 1, 1, 9, 0, 0, tzinfo=UTC)
+        started_at = dispatched_at + timedelta(seconds=5)
+
+        raw_workflow_id = f"sched-exec-{workflow_id}-trigger_1"
+
+        mock_create, _ = await self._run_launcher_with_info(
+            launcher, workflow_id, raw_workflow_id, dispatched_at, started_at
+        )
+
+        mock_create.assert_awaited_once()
+        assert mock_create.call_args[0][2] == dispatched_at
+        assert mock_create.call_args[0][3] == started_at
+
+    async def test_falls_back_when_suffix_is_not_a_timestamp(self) -> None:
+        """A non-RFC3339 suffix must not be mistaken for a fire time."""
+        launcher = _make_launcher()
+        workflow_id = uuid4()
+        dispatched_at = datetime(2024, 1, 1, 9, 0, 0, tzinfo=UTC)
+        started_at = dispatched_at + timedelta(seconds=5)
+
+        raw_workflow_id = f"sched-exec-{workflow_id}-trigger_1-manual-run"
+
+        mock_create, _ = await self._run_launcher_with_info(
+            launcher, workflow_id, raw_workflow_id, dispatched_at, started_at
+        )
+
+        mock_create.assert_awaited_once()
+        assert mock_create.call_args[0][2] == dispatched_at
 
 
 class TestMetricsRecording:
