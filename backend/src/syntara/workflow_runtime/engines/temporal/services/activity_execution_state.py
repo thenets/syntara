@@ -347,54 +347,14 @@ class ActivityExecutionStateMixin:
 
                 # Dispatch workflow-completed domain event through audit framework
                 # (activity counts are now accurate after commit)
-                activities = execution.activities or []
-                node_count = sum(1 for a in activities if a.status in TERMINAL_ACTIVITY_STATUSES)
-                error_count = sum(1 for a in activities if a.status == ActivityStatus.FAILED)
-                duration_ms = int((completed_at - execution.created_at).total_seconds() * 1000)
-                telemetry_status = _map_execution_status_to_telemetry(status)
-                # Surface a workflow timeout on the completion event so the timeout_count
-                # metric is derivable from a single event (AAP-92215).
-                error_type = _completion_error_type(
-                    is_workflow_timeout=event.event_type == EventType.EVENT_TYPE_WORKFLOW_EXECUTION_TIMED_OUT,
-                    has_error_details=bool(error_details),
+                self._emit_workflow_completion_events(
+                    execution,
+                    metadata,
+                    status=status,
+                    completed_at=completed_at,
+                    error_details=error_details,
+                    close_event=event,
                 )
-                trigger_type = next((a for a in ActivityName if a == execution.trigger_type), None)
-
-                self._dispatch_audit_event(
-                    WorkflowCompletedEvent(
-                        execution_id=execution.id,
-                        workflow_id=execution.workflow_id,
-                        status=telemetry_status,
-                        duration_ms=duration_ms,
-                        node_count=node_count,
-                        error_count=error_count,
-                        error_type=error_type,
-                        trigger_type=trigger_type,
-                        interface=execution.interface,
-                        mode=metadata.mode,
-                        workflow_version=metadata.workflow_version,
-                        used_published=metadata.used_published,
-                        is_retry=execution.retried_from_execution_id is not None,
-                        request_id=metadata.request_id,
-                        workflow_name=metadata.workflow_name,
-                    )
-                )
-
-                # Emit workflow error telemetry for engine-level workflow timeouts
-                if event.event_type == EventType.EVENT_TYPE_WORKFLOW_EXECUTION_TIMED_OUT:
-                    elapsed_time_ms = int((completed_at - execution.created_at).total_seconds() * 1000)
-                    self._dispatch_audit_event(
-                        WorkflowExecutionErrorEvent(
-                            execution_id=metadata.execution_id,
-                            workflow_id=metadata.workflow_id,
-                            timed_out_component=TimedOutComponent.WORKFLOW,
-                            configured_timeout_seconds=metadata.workflow_run_timeout_seconds or 0.0,
-                            elapsed_time_ms=elapsed_time_ms,
-                            error_type="WorkflowTimedOut",
-                            request_id=metadata.request_id,
-                            workflow_name=metadata.workflow_name,
-                        )
-                    )
 
             except Exception:
                 await session.rollback()
@@ -402,6 +362,75 @@ class ActivityExecutionStateMixin:
                     "Error updating execution status from workflow completion event", execution_id=metadata.execution_id
                 )
                 raise
+
+    def _emit_workflow_completion_events(
+        self,
+        execution: Execution,
+        metadata: ExecutionMonitorMetadata,
+        *,
+        status: ExecutionStatus,
+        completed_at: datetime,
+        error_details: str | None,
+        close_event: HistoryEvent | None,
+    ) -> None:
+        """Dispatch the audit events emitted when a workflow execution closes.
+
+        Shared by the realtime monitor's close path and startup
+        reconciliation so a run finalized outside the monitor produces the
+        same audit trail: one WorkflowCompletedEvent, plus a
+        WorkflowExecutionErrorEvent when the workflow closed on an
+        engine-level timeout.
+        """
+        is_workflow_timeout = (
+            close_event is not None and close_event.event_type == EventType.EVENT_TYPE_WORKFLOW_EXECUTION_TIMED_OUT
+        )
+        activities = execution.activities or []
+        node_count = sum(1 for a in activities if a.status in TERMINAL_ACTIVITY_STATUSES)
+        error_count = sum(1 for a in activities if a.status == ActivityStatus.FAILED)
+        duration_ms = int((completed_at - execution.created_at).total_seconds() * 1000)
+        telemetry_status = _map_execution_status_to_telemetry(status)
+        # Surface a workflow timeout on the completion event so the
+        # timeout_count metric is derivable from the event alone.
+        error_type = _completion_error_type(
+            is_workflow_timeout=is_workflow_timeout,
+            has_error_details=bool(error_details),
+        )
+        trigger_type = next((a for a in ActivityName if a == execution.trigger_type), None)
+
+        self._dispatch_audit_event(
+            WorkflowCompletedEvent(
+                execution_id=execution.id,
+                workflow_id=execution.workflow_id,
+                status=telemetry_status,
+                duration_ms=duration_ms,
+                node_count=node_count,
+                error_count=error_count,
+                error_type=error_type,
+                trigger_type=trigger_type,
+                interface=execution.interface,
+                mode=metadata.mode,
+                workflow_version=metadata.workflow_version,
+                used_published=metadata.used_published,
+                is_retry=execution.retried_from_execution_id is not None,
+                request_id=metadata.request_id,
+                workflow_name=metadata.workflow_name,
+            )
+        )
+
+        # Emit workflow error telemetry for engine-level workflow timeouts
+        if is_workflow_timeout:
+            self._dispatch_audit_event(
+                WorkflowExecutionErrorEvent(
+                    execution_id=metadata.execution_id,
+                    workflow_id=metadata.workflow_id,
+                    timed_out_component=TimedOutComponent.WORKFLOW,
+                    configured_timeout_seconds=metadata.workflow_run_timeout_seconds or 0.0,
+                    elapsed_time_ms=duration_ms,
+                    error_type="WorkflowTimedOut",
+                    request_id=metadata.request_id,
+                    workflow_name=metadata.workflow_name,
+                )
+            )
 
     def _update_non_terminal_activities_on_cancel(
         self,
