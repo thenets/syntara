@@ -7,7 +7,8 @@ Covers gaps not addressed by the DEV tests:
 - _mark_downstream_as_skipped: already-completed successor not re-skipped
 - _mark_remaining_unreachable_nodes: final pass catches un-executed nodes
 - _loop_body_complete: empty body and nested-loop-still-iterating edge cases
-- _clear_loop_body: non-dict results, multiple-iteration accumulation
+- _clear_loop_body: non-dict results, multiple-iteration accumulation,
+  propagated loop-failure marks reset with the outer body
 - get_skipped_nodes: includes failed-downstream nodes
 - per-node timeout: settings.timeout overrides the per-type catalog default
 """
@@ -958,6 +959,94 @@ class TestPropagateLoopBodyFailure:
         assert "join" not in wf.failed_nodes
         assert "join" not in wf.skipped_nodes
         assert "downstream" not in wf.skipped_nodes
+
+
+def _build_nested_cof_loop_graph() -> WorkflowGraph:
+    """Outer for_each loop whose body is an inner for_each loop with continue_on_failure."""
+    backend = InMemoryGraphBackend()
+    backend.add_node("trigger", {"id": "trigger", "type": "manual_trigger", "parameters": {}})
+    backend.add_node(
+        "outer_loop",
+        {"id": "outer_loop", "type": "loop", "parameters": {"type": "for_each", "items": [1, 2]}},
+    )
+    backend.add_node(
+        "inner_loop",
+        {
+            "id": "inner_loop",
+            "type": "loop",
+            "parameters": {"type": "for_each", "items": [1, 2]},
+            "settings": {"continue_on_failure": True},
+        },
+    )
+    backend.add_node("body", {"id": "body", "type": "script_python", "parameters": {}})
+    backend.add_node("inner_tail", {"id": "inner_tail", "type": "script_python", "parameters": {}})
+    backend.add_edge("trigger", "outer_loop")
+    backend.add_edge("outer_loop", "inner_loop", {"from_port": "iterate"})
+    backend.add_edge("inner_loop", "body", {"from_port": "iterate"})
+    backend.add_edge("body", "inner_loop", {"to_port": "iterate"})
+    backend.add_edge("inner_loop", "inner_tail", {"from_port": "complete"})
+    backend.add_edge("inner_tail", "outer_loop", {"to_port": "iterate"})
+    return WorkflowGraph(backend)
+
+
+class TestNestedCofLoopFailureResetsWithOuterBody:
+    """Nested CoF loops marked failed by a body failure must reset per outer iteration.
+
+    The propagated failure mark is routing bookkeeping that steers the loop to its
+    complete port so its tail can run; it is not a node failure. When the outer
+    loop clears its body before the next iteration, the mark must go with it —
+    otherwise the dedup guard in _propagate_loop_body_failure swallows the next
+    iteration's body failure and the loop's tail never runs again.
+    """
+
+    def _seed_outer_iteration_state(self, wf: OrchestratorWorkflow) -> None:
+        """Mirror engine tracking once the outer body is running its inner loop."""
+        wf.loop_body_map["inner_loop"] = "outer_loop"
+        wf.loop_body_map["body"] = "inner_loop"
+        wf.loop_body_map["inner_tail"] = "outer_loop"
+        wf.loop_state["inner_loop"] = ForEachLoopState(items=[1, 2])
+        wf.resolver.set_namespace("inner_loop", {"status": "iterating"})
+        wf.node_control_data["inner_loop"] = {"next_port": "iterate", "current_index": 0}
+
+    def test_propagated_loop_failure_clears_with_outer_body(self) -> None:
+        """Body failure re-marks a CoF inner loop after the outer loop re-iterates."""
+        graph = _build_nested_cof_loop_graph()
+        wf = _make_workflow()
+        self._seed_outer_iteration_state(wf)
+
+        # First outer iteration: the inner body fails, and the inner loop
+        # (continue_on_failure) is marked failed to route it to its complete port.
+        wf._handle_node_failure("body", ValueError("script crashed"), graph, continue_on_failure=False)
+
+        assert wf.failed_nodes["inner_loop"] == "Loop body node 'body' failed"
+        assert "inner_loop" in wf._cof_failed_nodes
+        assert wf.node_control_data["inner_loop"]["next_port"] == "complete"
+        # The main loop drains this set by scheduling the loop's complete-port tail.
+        assert "inner_loop" in wf._timed_out_converge_nodes
+        wf._timed_out_converge_nodes.clear()
+
+        # The outer iteration finishes; the engine clears the outer body before
+        # scheduling the next iteration.
+        wf.resolver.set_namespace("inner_tail", {"status": "completed"})
+        wf._clear_loop_body("outer_loop")
+
+        # The inner loop must start the next outer iteration clean...
+        assert "inner_loop" not in wf.failed_nodes
+        assert "inner_loop" not in wf._cof_failed_nodes
+        assert "inner_loop" not in wf.node_control_data
+        assert "inner_loop" not in wf.loop_state
+        # ...while the body node's own failure record survives the reset.
+        assert "body" in wf.failed_nodes
+
+        # Second outer iteration: the re-initialized inner loop fails again; it must
+        # be re-marked and its tail re-scheduled, not swallowed by the dedup guard.
+        self._seed_outer_iteration_state(wf)
+        wf._handle_node_failure("body", ValueError("script crashed again"), graph, continue_on_failure=False)
+
+        assert wf.failed_nodes["inner_loop"] == "Loop body node 'body' failed"
+        assert "inner_loop" in wf._cof_failed_nodes
+        assert wf.node_control_data["inner_loop"]["next_port"] == "complete"
+        assert "inner_loop" in wf._timed_out_converge_nodes
 
 
 class TestScheduleSuccessorsSkipBehavior:
