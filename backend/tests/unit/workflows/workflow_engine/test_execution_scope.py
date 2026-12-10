@@ -1,8 +1,9 @@
-"""Unit tests for _apply_execution_scope — parallel-branch and multi-trigger isolation."""
+"""Unit tests for _apply_execution_scope — parallel-branch, multi-trigger and loop isolation."""
 
+import asyncio
 from collections.abc import Generator
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -38,6 +39,7 @@ def _make_workflow(stop_after_nodes: set[str] | None = None) -> OrchestratorWork
     wf._timeout_tasks = {}
     wf._timed_out_converge_nodes = set()
     wf._detached_nodes = set()
+    wf._active_ep_nodes = set()
     wf._cof_failed_nodes = set()
     wf._converge_branch_nodes = {}
     init_workflow_runtime(wf)
@@ -177,3 +179,98 @@ class TestApplyExecutionScope:
 
         assert "b" not in wf.skipped_nodes
         assert "a" not in wf.skipped_nodes
+
+
+def _build_loop_graph() -> WorkflowGraph:
+    """Build trigger -> loop, with loop -(iterate)-> body and loop -(complete)-> after.
+
+    The body's feedback edge back to the loop is omitted, matching
+    WorkflowGraph.from_dict, which excludes ``to_port="iterate"`` edges.
+    """
+    backend = InMemoryGraphBackend()
+    backend.add_node("trigger", _node("trigger", "manual_trigger"))
+    backend.add_node("loop", _node("loop", "loop"))
+    backend.add_node("body", _node("body"))
+    backend.add_node("after", _node("after"))
+    backend.add_edge("trigger", "loop", None)
+    backend.add_edge("loop", "body", {"from_port": "iterate"})
+    backend.add_edge("loop", "after", {"from_port": "complete"})
+    return WorkflowGraph(backend)
+
+
+def _build_nested_loop_graph() -> WorkflowGraph:
+    """Build trigger -> outer -(iterate)-> inner -(iterate)-> inner_body, outer -(complete)-> after."""
+    backend = InMemoryGraphBackend()
+    backend.add_node("trigger", _node("trigger", "manual_trigger"))
+    backend.add_node("outer", _node("outer", "loop"))
+    backend.add_node("inner", _node("inner", "loop"))
+    backend.add_node("inner_body", _node("inner_body"))
+    backend.add_node("after", _node("after"))
+    backend.add_edge("trigger", "outer", None)
+    backend.add_edge("outer", "inner", {"from_port": "iterate"})
+    backend.add_edge("inner", "inner_body", {"from_port": "iterate"})
+    backend.add_edge("inner", "outer", {"from_port": "complete"})
+    backend.add_edge("outer", "after", {"from_port": "complete"})
+    return WorkflowGraph(backend)
+
+
+class TestApplyExecutionScopeLoopTarget:
+    """A loop target must keep its iterate-port body inside the test scope.
+
+    The scope walks ancestors, but loop feedback edges are excluded from the
+    graph, so body nodes are unreachable from the loop's predecessors. Without
+    the body in scope a loop test cannot iterate.
+    """
+
+    def test_loop_target_keeps_body_in_scope(self) -> None:
+        graph = _build_loop_graph()
+
+        wf = _make_workflow(stop_after_nodes={"loop"})
+        wf._apply_execution_scope(graph)
+
+        assert "body" not in wf.skipped_nodes
+        assert "loop" not in wf.skipped_nodes
+        assert "after" in wf.skipped_nodes
+
+    def test_nested_loop_target_keeps_inner_body_in_scope(self) -> None:
+        graph = _build_nested_loop_graph()
+
+        wf = _make_workflow(stop_after_nodes={"outer"})
+        wf._apply_execution_scope(graph)
+
+        assert wf.skipped_nodes == {"after"}
+
+    def test_scoped_loop_target_schedules_body_on_iterate(self) -> None:
+        """Routing via "iterate" must schedule the body so iterations actually run."""
+        graph = _build_loop_graph()
+        wf = _make_workflow(stop_after_nodes={"loop"})
+        wf._apply_execution_scope(graph)
+        wf.node_control_data["loop"] = {"next_port": "iterate"}
+
+        pending_tasks: dict[str, asyncio.Task[Any]] = {}
+
+        async def scenario() -> None:
+            with patch.object(wf, "_execute_node", new_callable=AsyncMock, return_value={}):
+                await wf._schedule_successors(completed_node_id="loop", graph=graph, pending_tasks=pending_tasks)
+                # Let the created body task run to completion (mocked) before asserting.
+                await asyncio.sleep(0)
+
+        asyncio.run(scenario())
+
+        assert "body" in pending_tasks
+        assert "after" not in pending_tasks
+        assert wf.loop_body_map.get("body") == "loop"
+
+    def test_scoped_loop_target_stops_when_loop_completes(self) -> None:
+        """Routing via "complete" must still stop, leaving post-loop successors unscheduled."""
+        graph = _build_loop_graph()
+        wf = _make_workflow(stop_after_nodes={"loop"})
+        wf._apply_execution_scope(graph)
+        wf.node_control_data["loop"] = {"next_port": "complete"}
+
+        pending_tasks: dict[str, asyncio.Task[Any]] = {}
+
+        asyncio.run(wf._schedule_successors(completed_node_id="loop", graph=graph, pending_tasks=pending_tasks))
+
+        assert pending_tasks == {}
+        assert "after" in wf.skipped_nodes
