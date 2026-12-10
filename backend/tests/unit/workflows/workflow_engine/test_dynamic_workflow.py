@@ -1306,6 +1306,89 @@ class TestConvergeAnyStrategy:
         finally:
             loop.close()
 
+    def test_execute_converge_node_excludes_failed_predecessor(self) -> None:
+        """A failed predecessor must not be reported as a completed branch."""
+        graph = _build_fanin_graph()
+        wf = _make_workflow(failed_nodes={"node_b": "error b"})
+        # Any-strategy race: node_a already satisfies the gate while node_b failed;
+        # node_b still has a namespace with its failure payload.
+        wf.resolver.set_namespace("node_a", {"status": "completed", "output": "result_a"})
+        wf.resolver.set_namespace("node_b", {"status": "failed", "error": "error b"})
+
+        loop = asyncio.new_event_loop()
+        try:
+            with patch("syntara.workflow_runtime.engines.temporal.dynamic_workflow.workflow") as mock_wf:
+                mock_wf.execute_activity = AsyncMock(return_value={"status": "completed"})
+                loop.run_until_complete(
+                    wf._execute_converge_node(
+                        node_id="converge_node",
+                        resolved_parameters={"strategy": "any", "n_required": 1},
+                        outputs={},
+                        graph=graph,
+                    )
+                )
+                predecessor_results = mock_wf.execute_activity.call_args.kwargs.get("args", [])[2]
+                assert "node_a" in predecessor_results
+                assert "node_b" not in predecessor_results
+        finally:
+            loop.close()
+
+    def test_execute_converge_node_excludes_iterating_loop_predecessor(self) -> None:
+        """A loop predecessor that routed back to iterate is in flight, not completed."""
+        graph = _build_fanin_graph()
+        wf = _make_workflow()
+        wf.resolver.set_namespace("node_a", {"status": "completed", "output": "result_a"})
+        # node_b published output for its last pass but is iterating again, so the
+        # firing rule does not count it as completed yet.
+        wf.resolver.set_namespace("node_b", {"status": "completed", "output": "result_b"})
+        wf.node_control_data["node_b"] = {"next_port": "iterate"}
+
+        loop = asyncio.new_event_loop()
+        try:
+            with patch("syntara.workflow_runtime.engines.temporal.dynamic_workflow.workflow") as mock_wf:
+                mock_wf.execute_activity = AsyncMock(return_value={"status": "completed"})
+                loop.run_until_complete(
+                    wf._execute_converge_node(
+                        node_id="converge_node",
+                        resolved_parameters={"strategy": "any", "n_required": 1},
+                        outputs={},
+                        graph=graph,
+                    )
+                )
+                predecessor_results = mock_wf.execute_activity.call_args.kwargs.get("args", [])[2]
+                assert "node_a" in predecessor_results
+                assert "node_b" not in predecessor_results
+        finally:
+            loop.close()
+
+    def test_execute_converge_node_keeps_continue_on_failure_predecessor(self) -> None:
+        """A failed predecessor with continue_on_failure counts as completed."""
+        graph = _build_fanin_graph()
+        wf = _make_workflow(failed_nodes={"node_b": "error b"})
+        wf._cof_failed_nodes = {"node_b"}
+        wf.resolver.set_namespace("node_a", {"status": "completed", "output": "result_a"})
+        wf.resolver.set_namespace("node_b", {"status": "failed", "error": "error b"})
+
+        loop = asyncio.new_event_loop()
+        try:
+            with patch("syntara.workflow_runtime.engines.temporal.dynamic_workflow.workflow") as mock_wf:
+                mock_wf.execute_activity = AsyncMock(return_value={"status": "completed"})
+                loop.run_until_complete(
+                    wf._execute_converge_node(
+                        node_id="converge_node",
+                        resolved_parameters={"strategy": "any", "n_required": 1},
+                        outputs={},
+                        graph=graph,
+                    )
+                )
+                predecessor_results = mock_wf.execute_activity.call_args.kwargs.get("args", [])[2]
+                assert "node_a" in predecessor_results
+                # The branch failed but continued, so its payload still feeds the
+                # converge aggregation and counts toward completed branches.
+                assert "node_b" in predecessor_results
+        finally:
+            loop.close()
+
 
 # ---------------------------------------------------------------------------
 # Tests: Converge ANY failure semantics
