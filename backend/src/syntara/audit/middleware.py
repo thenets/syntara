@@ -16,7 +16,7 @@ import contextlib
 import time
 from http import HTTPStatus
 from posixpath import normpath
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 from urllib.parse import parse_qs, unquote
 from uuid import UUID
 
@@ -103,16 +103,32 @@ class AuditMiddleware:
 
         """
         self.app = app
+        self._fastapi_app = fastapi_app
 
-        # Pre-filter routes to only those containing context ID path params
-        # This optimizes _resolve_context_ids from O(n) to O(m) where m << n
-        from syntara.core.router_discovery import iter_api_routes  # noqa: PLC0415
+        # Snapshot of routes containing context ID path params, built lazily
+        # on first use (see _get_context_routes). The application registers
+        # this middleware before its routers are discovered and included
+        # during lifespan startup, so a snapshot taken here would be empty.
+        self._context_routes: list[Any] | None = None
 
-        self._context_routes = [
-            route
-            for route in iter_api_routes(fastapi_app)
-            if any(param in route.path for param in ["{workflow_id}", "{execution_id}", "{activity_id}"])
-        ]
+    def _get_context_routes(self) -> list[Any]:
+        """Return context routes, building the snapshot on first use.
+
+        Pre-filters routes to only those containing context ID path params,
+        which optimizes _resolve_context_ids from O(n) to O(m) where m << n.
+        Requests are only served after lifespan startup has registered all
+        routers, so the first request always sees the complete route table.
+        The snapshot is computed at most once.
+        """
+        if self._context_routes is None:
+            from syntara.core.router_discovery import iter_api_routes  # noqa: PLC0415
+
+            self._context_routes = [
+                route
+                for route in iter_api_routes(self._fastapi_app)
+                if any(param in route.path for param in ["{workflow_id}", "{execution_id}", "{activity_id}"])
+            ]
+        return self._context_routes
 
     @staticmethod
     def _normalize_path(path: str) -> str:
@@ -224,9 +240,9 @@ class AuditMiddleware:
 
         """
         # Try to match the route to extract path_params before routing occurs
-        # Only check routes that have context ID params (pre-filtered in __init__)
+        # Only check routes that have context ID params (pre-filtered snapshot)
         path_params = {}
-        for route in self._context_routes:
+        for route in self._get_context_routes():
             match, child_scope = route.matches(scope)
             if match == Match.FULL:
                 path_params = child_scope.get("path_params", {})
