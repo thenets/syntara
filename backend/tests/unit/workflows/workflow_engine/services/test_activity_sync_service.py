@@ -1506,6 +1506,36 @@ class TestExecutionStatusUpdates:
         mock_session.commit.assert_not_awaited()
 
     @pytest.mark.asyncio
+    async def test_update_execution_to_running_propagates_transient_db_error(self) -> None:
+        """Transient DB failures must propagate so the monitor retries the STARTED event.
+
+        Swallowing them would let the caller advance past the event with the
+        execution still PENDING, and the transition would never be retried.
+        """
+        from sqlalchemy.exc import OperationalError
+
+        execution = self._create_mock_execution(self.execution_id, status="PENDING")
+
+        mock_result = Mock()
+        mock_result.one_or_none.return_value = execution
+        mock_session = Mock()
+        mock_session.exec = AsyncMock(return_value=mock_result)
+        mock_session.commit = AsyncMock(side_effect=OperationalError("", [], Exception("pool exhausted")))
+        mock_session.rollback = AsyncMock()
+        mock_session.__aenter__ = AsyncMock(return_value=mock_session)
+        mock_session.__aexit__ = AsyncMock(return_value=None)
+
+        self.mock_session_factory.return_value = mock_session
+
+        event = self._create_workflow_event(EventType.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED, event_id=5)
+        metadata = create_test_metadata(execution_id=self.execution_id)
+
+        with pytest.raises(OperationalError):
+            await self.service._update_execution_to_running(metadata, event)
+
+        mock_session.rollback.assert_awaited_once()
+
+    @pytest.mark.asyncio
     async def test_update_execution_status_on_completion(self) -> None:
         """Test updating execution status to COMPLETED when workflow completes."""
         from syntara.workflows.models.execution import ExecutionStatus
@@ -4821,6 +4851,35 @@ class TestMonitorExecutionRetry:
         assert all(m is self.metadata for m in metadata_instances)
         assert self.metadata.last_processed_event_id == 20
 
+    @pytest.mark.asyncio
+    async def test_retries_transient_error_during_initialization(self) -> None:
+        """Transient DB errors during initialization get the same retry as the loop.
+
+        Without retry, one pool timeout before the loop starts aborts monitoring
+        entirely and the execution is stranded in PENDING even though its
+        workflow runs to completion.
+        """
+        from sqlalchemy.exc import OperationalError
+
+        init_side_effect: list[Any] = [
+            OperationalError("", [], Exception("pool exhausted")),
+            OperationalError("", [], Exception("pool exhausted")),
+            self.metadata,
+        ]
+
+        with (
+            patch.object(
+                self.service, "_initialize_monitoring", new_callable=AsyncMock, side_effect=init_side_effect
+            ) as mock_init,
+            patch.object(self.service, "_run_monitor_loop", new_callable=AsyncMock, return_value=True) as mock_loop,
+            patch(self._SLEEP_PATH, new_callable=AsyncMock) as mock_sleep,
+        ):
+            await self.service._monitor_execution(self.execution_id, "temporal-wf-id")
+
+        assert mock_init.await_count == 3
+        mock_loop.assert_awaited_once()
+        assert mock_sleep.await_count == 2
+
 
 class TestPendingSyncEventIds:
     """Test pending_sync_event_ids mechanism."""
@@ -5838,6 +5897,49 @@ class TestReconcileStaleExecutions:
         """
         service, mock_session, mock_client = self._make_service()
         execution = self._make_paused_approval_execution()
+
+        mock_event = Mock()
+        mock_event.event_type = EventType.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED
+        mock_event.event_time = datetime(2026, 1, 1, 0, 5, tzinfo=UTC)
+        mock_event.workflow_execution_completed_event_attributes = None
+        mock_client.get_workflow_handle = Mock(
+            return_value=self._make_temporal_handle("COMPLETED", events=[mock_event]),
+        )
+
+        async def _exec(stmt: Select[tuple[Execution]]) -> Mock:
+            result = Mock()
+            result.all.return_value = [execution] if self._status_query_matches(stmt, execution.status) else []
+            result.one_or_none.return_value = execution
+            return result
+
+        mock_session.exec = _exec
+
+        with patch.object(service, "_publish_snapshot", new_callable=AsyncMock):
+            await service.reconcile_stale_executions()
+
+        assert execution.status == ExecutionStatus.COMPLETED
+
+    def _make_stranded_pending_execution(self) -> Mock:
+        """Create a mock execution stranded in PENDING (its monitor never started)."""
+        execution = Mock(spec=Execution)
+        execution.id = uuid4()
+        execution.temporal_workflow_id = f"workflow-{execution.id}"
+        execution.status = ExecutionStatus.PENDING
+        execution.created_at = datetime(2026, 1, 1, tzinfo=UTC)
+        execution.activities = []
+        return execution
+
+    @pytest.mark.asyncio
+    async def test_pending_execution_is_swept_by_reconciliation(self) -> None:
+        """Startup reconciliation must sweep PENDING executions as a safety net.
+
+        A monitor that died before its first DB write leaves the execution row
+        in PENDING while the Temporal workflow can still finish. Reconciliation
+        must include PENDING rows so they are brought in line with Temporal's
+        terminal status instead of staying stranded.
+        """
+        service, mock_session, mock_client = self._make_service()
+        execution = self._make_stranded_pending_execution()
 
         mock_event = Mock()
         mock_event.event_type = EventType.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED

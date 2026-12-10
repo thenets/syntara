@@ -332,10 +332,10 @@ class ActivitySyncMonitorMixin:
         race conditions between the two sources.
 
         Transient errors (DB pool exhaustion, brief network blips) trigger
-        retries with exponential backoff. The event stream is re-established
-        from the last successfully processed event on each retry. Retries
-        stop once the execution reaches a terminal state or the service shuts
-        down.
+        retries with exponential backoff. Initialization gets the same retry
+        before the loop starts. The event stream is re-established from the
+        last successfully processed event on each retry. Retries stop once
+        the execution reaches a terminal state or the service shuts down.
 
         Args:
             execution_id: Database execution ID
@@ -352,15 +352,27 @@ class ActivitySyncMonitorMixin:
 
             handle: WorkflowHandle[Any, Any] = self.temporal_client.get_workflow_handle(temporal_workflow_id)
 
-            metadata = await self._initialize_monitoring(execution_id, request_id=request_id)
-
+            metadata: ExecutionMonitorMetadata | None = None
             delay = _MONITOR_RETRY_BASE_DELAY_S
             attempt = 0
 
             while not self._shutdown:
-                completed = await self._run_monitor_loop(handle, metadata, execution_id)
-                if completed:
-                    break
+                # Initialization reads and writes the database too, so transient
+                # errors here get the same retry/backoff as the monitor loop.
+                # Without it, one pool timeout before the loop starts would abort
+                # monitoring and leave the execution stuck in PENDING.
+                if metadata is None:
+                    try:
+                        metadata = await self._initialize_monitoring(execution_id, request_id=request_id)
+                    except (OperationalError, InterfaceError, SATimeoutError, OSError):
+                        logger.exception(
+                            "Transient error initializing activity monitor",
+                            execution_id=execution_id,
+                        )
+                if metadata is not None:
+                    completed = await self._run_monitor_loop(handle, metadata, execution_id)
+                    if completed:
+                        break
 
                 attempt += 1
                 logger.warning(

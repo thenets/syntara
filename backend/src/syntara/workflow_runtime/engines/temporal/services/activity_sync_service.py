@@ -10,6 +10,8 @@ from typing import Any, Literal
 from uuid import UUID
 
 import structlog
+from sqlalchemy.exc import InterfaceError, OperationalError
+from sqlalchemy.exc import TimeoutError as SATimeoutError
 from sqlalchemy.ext.asyncio import async_sessionmaker
 from sqlalchemy.orm import selectinload
 from sqlmodel import select
@@ -293,6 +295,14 @@ class ActivitySyncService(
                         execution_id=metadata.execution_id,
                         current_status=execution.status.value,
                     )
+            except (OperationalError, InterfaceError, SATimeoutError, OSError):
+                await session.rollback()
+                # Transient DB failures must propagate: the monitor loop's retry
+                # re-establishes the stream from the last processed event and
+                # replays this one. Swallowing them here would advance past the
+                # started event with the execution still PENDING, and the
+                # transition would never be retried.
+                raise
             except Exception:
                 await session.rollback()
                 logger.exception("Error updating execution to RUNNING", execution_id=metadata.execution_id)
@@ -315,19 +325,21 @@ class ActivitySyncService(
 
     _RECONCILABLE_EXECUTION_STATUSES: frozenset[ExecutionStatus] = frozenset(
         {
+            ExecutionStatus.PENDING,
             ExecutionStatus.RUNNING,
             ExecutionStatus.PAUSED,
         }
     )
 
     async def reconcile_stale_executions(self) -> None:
-        """Reconcile executions stuck in RUNNING or PAUSED status after a worker restart.
+        """Reconcile executions stuck in PENDING, RUNNING or PAUSED status after a worker restart.
 
-        Queries the database for executions in RUNNING or PAUSED status (e.g. an
-        approval node left PAUSED awaiting a decision), checks each one's Temporal
-        workflow status, and updates the DB for any that have already completed in
-        Temporal. Executions still running in Temporal are skipped to avoid
-        duplicate monitoring across workers.
+        Queries the database for executions in PENDING, RUNNING or PAUSED status
+        (e.g. a monitor that died before its first write left the row PENDING,
+        or an approval node left it PAUSED awaiting a decision), checks each
+        one's Temporal workflow status, and updates the DB for any that have
+        already completed in Temporal. Executions still running in Temporal are
+        skipped to avoid duplicate monitoring across workers.
         """
         try:
             async with self.session_factory() as session:
