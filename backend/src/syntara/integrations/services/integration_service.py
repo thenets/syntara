@@ -80,6 +80,7 @@ from syntara.integrations.models.integration import (
 )
 from syntara.integrations.models.integration_configuration import IntegrationConfigurationInputTypes
 from syntara.integrations.models.llm_model import LLMModel
+from syntara.integrations.services.clock import db_now
 from syntara.integrations.services.model_profile_lookup import lookup_model_profile
 from syntara.settings.cache.settings_cache import get_runtime_settings
 from syntara.tool_manager.models.tool import Tool, ToolParameter, ToolParameterType, ToolStatus
@@ -193,7 +194,9 @@ class IntegrationService(UserReferenceResolverMixin, BaseService):
             ]
             enabled_map = {t.name: t.enabled for t in data.discovered_tools}
             synced, updated, missing = await self._sync_mcp_tools(integration, discovered, enabled_map=enabled_map)
-            now = datetime.now(UTC)
+            # Stamp from the database clock: these fields drive scheduling and
+            # must not carry this worker's local clock skew.
+            now = await db_now(self.session)
             integration.refresh_status = IntegrationRefreshStatus.AVAILABLE
             integration.last_refreshed_at = now
             integration.last_successful_refresh_at = now
@@ -219,7 +222,8 @@ class IntegrationService(UserReferenceResolverMixin, BaseService):
             synced, updated, missing = await self._sync_llm_models(
                 integration, discovered_models, enabled_map=enabled_map, default_model_id=default_model_id
             )
-            now = datetime.now(UTC)
+            # Same database-clock stamping as the MCP branch above.
+            now = await db_now(self.session)
             integration.refresh_status = IntegrationRefreshStatus.AVAILABLE
             integration.last_refreshed_at = now
             integration.last_successful_refresh_at = now
@@ -798,7 +802,9 @@ class IntegrationService(UserReferenceResolverMixin, BaseService):
         for field in data.model_fields_set:
             setattr(integration, field, getattr(data, field))
 
-        integration.last_validated_at = datetime.now(UTC)
+        # Stamp from the database clock so the health-check worker (which also
+        # compares against the database clock) sees a consistent timestamp.
+        integration.last_validated_at = await db_now(self.session)
 
         await self.session.flush()
         return await self._to_read_with_counts(integration)
@@ -832,7 +838,9 @@ class IntegrationService(UserReferenceResolverMixin, BaseService):
         """Persist ERROR validation state, dispatch audit event, and re-raise."""
         integration.validation_status = IntegrationStatus.ERROR
         integration.validation_error = str(error)
-        integration.last_validated_at = datetime.now(UTC)
+        # Stamp from the database clock so a skewed worker clock cannot
+        # postpone the integration's next scheduled check.
+        integration.last_validated_at = await db_now(self.session)
         await self.session.commit()
         AuditEventDispatcher.dispatch(
             IntegrationValidateEvent(
@@ -850,7 +858,9 @@ class IntegrationService(UserReferenceResolverMixin, BaseService):
         """Persist ERROR refresh state, dispatch audit event, and re-raise."""
         integration.refresh_status = IntegrationRefreshStatus.ERROR
         integration.refresh_error = str(error)
-        integration.last_refreshed_at = datetime.now(UTC)
+        # Stamp from the database clock so a skewed worker clock cannot
+        # postpone the integration's next scheduled discovery run.
+        integration.last_refreshed_at = await db_now(self.session)
         await self.session.commit()
         AuditEventDispatcher.dispatch(
             IntegrationRefreshEvent(
@@ -866,9 +876,10 @@ class IntegrationService(UserReferenceResolverMixin, BaseService):
     async def _handle_failed_discover(self, integration_id: UUID, discover_result: DiscoverResult) -> RefreshResult:
         """Persist ERROR state when adapter discovery reports failure."""
         integration = await self._get_or_raise(integration_id, for_update=True)
+        now = await db_now(self.session)
         integration.refresh_status = IntegrationRefreshStatus.ERROR
         integration.refresh_error = discover_result.error
-        integration.last_refreshed_at = datetime.now(UTC)
+        integration.last_refreshed_at = now
         await self.session.commit()
         AuditEventDispatcher.dispatch(
             IntegrationRefreshEvent(
@@ -883,7 +894,7 @@ class IntegrationService(UserReferenceResolverMixin, BaseService):
             synced_count=0,
             updated_count=0,
             missing_count=0,
-            refreshed_at=integration.last_refreshed_at or datetime.now(UTC),
+            refreshed_at=integration.last_refreshed_at or now,
         )
 
     async def _sync_discovered_resources(
@@ -912,7 +923,7 @@ class IntegrationService(UserReferenceResolverMixin, BaseService):
         integration = await self._get_or_raise(integration_id, for_update=True)
         integration.refresh_status = IntegrationRefreshStatus.ERROR
         integration.refresh_error = f"Unexpected error during refresh: {type(exc).__name__}"
-        integration.last_refreshed_at = datetime.now(UTC)
+        integration.last_refreshed_at = await db_now(self.session)
         await self.session.commit()
 
     async def validate_integration(self, integration_id: UUID) -> ValidateResult:
@@ -970,7 +981,7 @@ class IntegrationService(UserReferenceResolverMixin, BaseService):
             integration = await self._get_or_raise(integration_id, for_update=True)
             integration.validation_status = IntegrationStatus.AVAILABLE if result.success else IntegrationStatus.ERROR
             integration.validation_error = result.error
-            integration.last_validated_at = datetime.now(UTC)
+            integration.last_validated_at = await db_now(self.session)
             await self.session.commit()
             logger.info(
                 "Integration validation completed",
@@ -988,7 +999,7 @@ class IntegrationService(UserReferenceResolverMixin, BaseService):
             integration = await self._get_or_raise(integration_id, for_update=True)
             integration.validation_status = IntegrationStatus.ERROR
             integration.validation_error = f"Unexpected error during validation: {type(exc).__name__}"
-            integration.last_validated_at = datetime.now(UTC)
+            integration.last_validated_at = await db_now(self.session)
             await self.session.commit()
             raise
 
@@ -1043,21 +1054,28 @@ class IntegrationService(UserReferenceResolverMixin, BaseService):
     _RECENT_REFRESH_SECONDS = 60
 
     @staticmethod
-    def _skip_if_recently_refreshed(integration: Integration, threshold_seconds: int) -> RefreshResult | None:
-        """Return a no-op RefreshResult if refreshed within *threshold_seconds*, else None."""
-        if integration.last_refreshed_at and (datetime.now(UTC) - integration.last_refreshed_at) < timedelta(
-            seconds=threshold_seconds
-        ):
+    def _skip_if_recently_refreshed(
+        integration: Integration, threshold_seconds: int, now: datetime
+    ) -> RefreshResult | None:
+        """Return a no-op RefreshResult if refreshed within *threshold_seconds*, else None.
+
+        *now* is the authoritative (database) clock. A stamp dated after it
+        can only come from a skewed writer clock and is not trusted as
+        evidence of a recent refresh — such rows fall through so the
+        refresh overwrites the bogus stamp.
+        """
+        last = integration.last_refreshed_at
+        if last is not None and last <= now and (now - last) < timedelta(seconds=threshold_seconds):
             logger.info(
                 "Skipping refresh; recently refreshed",
                 integration_id=str(integration.id),
-                last_refreshed_at=integration.last_refreshed_at.isoformat(),
+                last_refreshed_at=last.isoformat(),
             )
             return RefreshResult(
                 synced_count=0,
                 updated_count=0,
                 missing_count=0,
-                refreshed_at=integration.last_refreshed_at,
+                refreshed_at=last,
             )
         return None
 
@@ -1078,8 +1096,12 @@ class IntegrationService(UserReferenceResolverMixin, BaseService):
         logger.info("Starting integration refresh", integration_id=str(integration_id))
         integration = await self._get_or_raise(integration_id)
 
-        if skip_if_recent and (skipped := self._skip_if_recently_refreshed(integration, self._RECENT_REFRESH_SECONDS)):
-            return skipped
+        if skip_if_recent:
+            # Recency is judged against the database clock, the same clock the
+            # scheduled discovery worker uses, so overlapping jobs agree.
+            now = await db_now(self.session)
+            if skipped := self._skip_if_recently_refreshed(integration, self._RECENT_REFRESH_SECONDS, now):
+                return skipped
 
         if integration.integration_type not in _REFRESHABLE_TYPES:
             raise IntegrationRefreshNotSupportedError(integration_id, integration.integration_type.value)
@@ -1117,7 +1139,7 @@ class IntegrationService(UserReferenceResolverMixin, BaseService):
             )
 
             integration = await self._get_or_raise(integration_id, for_update=True)
-            now = datetime.now(UTC)
+            now = await db_now(self.session)
             integration.last_refreshed_at = now
             integration.last_successful_refresh_at = now
             warning = await self._default_model_missing(integration, discover_result.discovered_models or [])

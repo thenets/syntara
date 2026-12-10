@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 from uuid import uuid4
@@ -21,6 +22,10 @@ if TYPE_CHECKING:
     from contextlib import AbstractAsyncContextManager
 
 _SERVICE_IDENTITY = "worker.ao.svc"
+
+# Database clock value served by the mocked sessions: the batch workers read
+# "now" from the database instead of the local worker clock.
+_DB_NOW = datetime(2025, 1, 1, tzinfo=UTC)
 
 
 @pytest.fixture(autouse=True)
@@ -146,6 +151,7 @@ class TestRunIntegrationHealthCheck:
         batch_exec_result.all.return_value = [id1, id2]
 
         session = AsyncMock()
+        session.scalar = AsyncMock(return_value=_DB_NOW)
         # The batch query runs once on the outer session. Per-integration
         # sessions no longer issue any query of their own — the actor is now
         # a synthetic service principal (F3 fix), not a DB-looked-up admin
@@ -185,6 +191,7 @@ class TestRunIntegrationHealthCheck:
         batch_exec_result.all.return_value = []
 
         session = AsyncMock()
+        session.scalar = AsyncMock(return_value=_DB_NOW)
         session.exec = AsyncMock(return_value=batch_exec_result)
 
         mock_settings = MagicMock()
@@ -210,6 +217,7 @@ class TestRunIntegrationHealthCheck:
         batch_exec_result.all.return_value = [integration_id]
 
         session = AsyncMock()
+        session.scalar = AsyncMock(return_value=_DB_NOW)
         session.exec = AsyncMock(return_value=batch_exec_result)
 
         validate_result = MagicMock(success=True, error=None)
@@ -248,6 +256,7 @@ class TestRunIntegrationHealthCheck:
         batch_exec_result.all.return_value = [integration_id]
 
         session = AsyncMock()
+        session.scalar = AsyncMock(return_value=_DB_NOW)
         session.exec = AsyncMock(return_value=batch_exec_result)
 
         validate_result = MagicMock(success=False, error="Unable to connect to the service")
@@ -284,6 +293,7 @@ class TestRunIntegrationHealthCheck:
         batch_exec_result.all.return_value = [integration_id]
 
         session = AsyncMock()
+        session.scalar = AsyncMock(return_value=_DB_NOW)
         session.exec = AsyncMock(return_value=batch_exec_result)
 
         mock_service = MagicMock()
@@ -327,6 +337,7 @@ class TestRunIntegrationResourceDiscovery:
         batch_exec_result.all.return_value = [id1, id2]
 
         session = AsyncMock()
+        session.scalar = AsyncMock(return_value=_DB_NOW)
         session.exec = AsyncMock(return_value=batch_exec_result)
 
         refresh_result = MagicMock(synced_count=1, updated_count=2, missing_count=0)
@@ -361,6 +372,7 @@ class TestRunIntegrationResourceDiscovery:
         batch_exec_result.all.return_value = [id1, id2]
 
         session = AsyncMock()
+        session.scalar = AsyncMock(return_value=_DB_NOW)
         session.exec = AsyncMock(return_value=batch_exec_result)
 
         ok = MagicMock(synced_count=0, updated_count=0, missing_count=0)
