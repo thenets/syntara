@@ -4,7 +4,7 @@ Provides WebSocket event streaming from Redis streams for workflow executions.
 """
 
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from functools import lru_cache
 from typing import Any, cast
 from uuid import UUID
@@ -17,6 +17,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from starlette.websockets import WebSocket
 
 from syntara.audit.dispatcher import AuditEventDispatcher
+from syntara.core.cache.stream import StreamClient
 from syntara.core.database.session import AsyncSessionLocal
 from syntara.core.models.error import ErrorData
 from syntara.core.models.principal import PrincipalType
@@ -136,6 +137,62 @@ class WebSocketStreamingHandler(BaseWebSocketStreamingHandler):
 
         """
         return lambda e: e.get("type") == "final_snapshot"
+
+    def get_on_idle(
+        self,
+        session_state: dict[str, Any],
+        client: StreamClient,  # noqa: ARG002
+    ) -> Callable[[], Awaitable[bool | None]] | None:
+        """Return an idle callback that re-checks the execution status in the database.
+
+        The end-of-stream message is published best-effort after the execution
+        reaches a terminal state, so its publish can fail while the stream key
+        still exists. Without a fallback, the read loop would then wait for an
+        end marker that never arrives. The callback consults the execution's
+        status in the database on every idle read and stops the stream
+        gracefully once the terminal state is confirmed.
+
+        The terminal status must be observed on two consecutive idle checks
+        before stopping: the end marker is published right after the terminal
+        status is committed, and one idle block gives it time to arrive so a
+        healthy stream still delivers it.
+
+        Args:
+            session_state: Session state dict with execution_id
+            client: The StreamClient used for the event stream (unused here)
+
+        Returns:
+            Async callable that re-checks execution status while idle
+
+        """
+        execution_id: UUID = session_state["execution_id"]
+        terminal_status_seen = False
+
+        async def _check_execution_status_on_idle() -> bool | None:
+            nonlocal terminal_status_seen
+            try:
+                status = await self._check_execution_exists(execution_id)
+            except Exception:  # noqa: BLE001
+                logger.debug(
+                    "Idle execution status check failed, will retry on next idle",
+                    execution_id=execution_id,
+                )
+                return None
+
+            if status in TERMINAL_EXECUTION_STATUSES:
+                if terminal_status_seen:
+                    logger.info(
+                        "Execution reached terminal status while stream was idle, stopping stream",
+                        execution_id=execution_id,
+                        status=status.value,
+                    )
+                    return True
+                terminal_status_seen = True
+            else:
+                terminal_status_seen = False
+            return None
+
+        return _check_execution_status_on_idle
 
     def get_resource_id(self, session_state: dict[str, Any]) -> str:
         """Get execution ID as resource ID.
