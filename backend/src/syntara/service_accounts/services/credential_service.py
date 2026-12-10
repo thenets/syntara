@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import structlog
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import func, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -25,7 +26,9 @@ from syntara.service_accounts.exceptions import (
     CredentialExpirationInPastError,
     ServiceAccountCredentialLimitError,
     ServiceAccountCredentialNotFoundError,
+    ServiceAccountNotFoundError,
 )
+from syntara.service_accounts.models.service_account import ServiceAccount
 from syntara.service_accounts.models.service_account_credential import (
     ServiceAccountCredential,
     ServiceAccountCredentialStatus,
@@ -110,7 +113,24 @@ class ServiceAccountCredentialService(UserReferenceResolverMixin, BaseService):
         Returns:
             Tuple of (created credential, plaintext secret/key).
 
+        Raises:
+            ServiceAccountNotFoundError: If the service account no longer exists.
+            ServiceAccountCredentialLimitError: If the credential limit is reached.
+            CredentialExpirationInPastError: If expires_at is in the past.
+            CredentialExpirationExceededError: If expires_at exceeds the maximum lifetime.
+
         """
+        # Lock the owning row so a concurrent service-account delete
+        # serializes with this create; either the delete already committed
+        # (row gone -> not found) or it waits until this create commits and
+        # then cleans up the new credential too.
+        sa_result = await self.session.exec(
+            select(ServiceAccount).where(ServiceAccount.id == service_account_id).with_for_update()
+        )
+        if sa_result.one_or_none() is None:
+            msg = f"Service account {service_account_id} not found"
+            raise ServiceAccountNotFoundError(msg)
+
         await self._check_credential_limit(service_account_id)
 
         resolved_expires_at = await self._resolve_expires_at(expires_at)
@@ -129,8 +149,15 @@ class ServiceAccountCredentialService(UserReferenceResolverMixin, BaseService):
         )
 
         self.session.add(credential)
-        await self.session.flush()
-        await self.session.commit()
+        try:
+            await self.session.flush()
+            await self.session.commit()
+        except IntegrityError as e:
+            # The account row vanished between the locked lookup and the
+            # insert (delete committed by a session that skipped the lock).
+            await self.session.rollback()
+            msg = f"Service account {service_account_id} not found"
+            raise ServiceAccountNotFoundError(msg) from e
 
         logger.info(
             "Service account credential created",

@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import pytest
+from sqlalchemy.exc import IntegrityError
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -25,7 +26,9 @@ from syntara.service_accounts.exceptions import (
     CredentialExpirationInPastError,
     ServiceAccountCredentialLimitError,
     ServiceAccountCredentialNotFoundError,
+    ServiceAccountNotFoundError,
 )
+from syntara.service_accounts.models.service_account import ServiceAccount
 from syntara.service_accounts.models.service_account_credential import (
     ServiceAccountCredential,
     ServiceAccountCredentialStatus,
@@ -66,6 +69,16 @@ def _mock_count_result(count: int) -> MagicMock:
     """Create a mock exec result returning a count."""
     result = MagicMock()
     result.one.return_value = count
+    return result
+
+
+def _mock_sa_result(*, present: bool = True) -> MagicMock:
+    """Create a mock exec result for the service-account row lookup."""
+    result = MagicMock()
+    mock_sa = MagicMock(spec=ServiceAccount) if present else None
+    result.one_or_none.return_value = mock_sa
+    # Keep the legacy count path working if the mock is reused for the limit check.
+    result.one.return_value = 0
     return result
 
 
@@ -131,6 +144,72 @@ class TestCreateCredential:
                 service_account_id=uuid4(),
                 credential_type=ServiceAccountCredentialType.CLIENT_CREDENTIALS,
             )
+
+
+class TestCreateCredentialDeleteRace:
+    """Regression tests for the race between credential creation and service-account deletion."""
+
+    @pytest.mark.asyncio
+    async def test_create_locks_service_account_row(
+        self,
+        service: ServiceAccountCredentialService,
+        mock_session: AsyncMock,
+        override_runtime_settings: Callable[..., AbstractContextManager[object]],
+    ) -> None:
+        """Creating a credential must lock the owning row so a concurrent delete serializes."""
+        mock_session.exec.side_effect = [_mock_sa_result(present=True), _mock_count_result(0)]
+        sa_id = uuid4()
+        with override_runtime_settings({"service_accounts.credential_max_lifetime_days": 180}):
+            await service.create_credential(
+                service_account_id=sa_id,
+                credential_type=ServiceAccountCredentialType.CLIENT_CREDENTIALS,
+            )
+
+        first_stmt = mock_session.exec.call_args_list[0][0][0]
+        stmt_str = str(first_stmt)
+        assert "service_accounts" in stmt_str
+        assert "FOR UPDATE" in stmt_str
+
+    @pytest.mark.asyncio
+    async def test_create_raises_not_found_when_account_missing(
+        self,
+        service: ServiceAccountCredentialService,
+        mock_session: AsyncMock,
+        override_runtime_settings: Callable[..., AbstractContextManager[object]],
+    ) -> None:
+        """A credential create racing with a committed delete must surface as not-found, not 400."""
+        mock_session.exec.side_effect = [_mock_sa_result(present=False), _mock_count_result(0)]
+        sa_id = uuid4()
+        with (
+            override_runtime_settings({"service_accounts.credential_max_lifetime_days": 180}),
+            pytest.raises(ServiceAccountNotFoundError, match="not found"),
+        ):
+            await service.create_credential(
+                service_account_id=sa_id,
+                credential_type=ServiceAccountCredentialType.CLIENT_CREDENTIALS,
+            )
+        mock_session.add.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_create_maps_fk_integrity_error_to_not_found(
+        self,
+        service: ServiceAccountCredentialService,
+        mock_session: AsyncMock,
+        override_runtime_settings: Callable[..., AbstractContextManager[object]],
+    ) -> None:
+        """A residual FK violation (account row gone at insert time) must not leak a raw integrity error."""
+        mock_session.exec.side_effect = [_mock_sa_result(present=True), _mock_count_result(0)]
+        mock_session.flush.side_effect = IntegrityError("", {}, Exception("foreign key violation"))
+        sa_id = uuid4()
+        with (
+            override_runtime_settings({"service_accounts.credential_max_lifetime_days": 180}),
+            pytest.raises(ServiceAccountNotFoundError, match="not found"),
+        ):
+            await service.create_credential(
+                service_account_id=sa_id,
+                credential_type=ServiceAccountCredentialType.CLIENT_CREDENTIALS,
+            )
+        mock_session.rollback.assert_called_once()
 
 
 class TestGetCredential:
