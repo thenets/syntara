@@ -6,7 +6,7 @@ Tests the TemporalWorkerService class and global worker management functions.
 # SLF001: Tests need to access private members (_worker_task, registry) to verify internal state
 
 import asyncio
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -547,6 +547,131 @@ class TestTemporalWorkerServiceContextManager:
             # Verify service still stopped properly after exception
             assert service._worker_task is None
             assert service.client is None
+
+
+class TestWorkerTaskFailureObservation:
+    """The worker polling task dying must be observed and recorded.
+
+    The poller runs in a background task. If it stops on its own the process
+    can no longer process any work, so the service must record the failure
+    for the process lifecycle instead of idling silently.
+    """
+
+    @staticmethod
+    def _make_service() -> TemporalWorkerService:
+        return TemporalWorkerService(
+            temporal_address="test-address", namespace="test-namespace", task_queue="test-queue"
+        )
+
+    @staticmethod
+    async def _start_with_run(
+        service: TemporalWorkerService,
+        run_fn: Callable[[], Coroutine[Any, Any, None]],
+    ) -> None:
+        """Start the service with a mocked Temporal stack using ``run_fn`` for worker.run."""
+        mock_client = MagicMock()
+        mock_worker = MagicMock()
+        mock_worker.run = run_fn
+
+        with (
+            patch(
+                "syntara.workflow_runtime.engines.temporal.services.temporal_worker.Client.connect",
+                new=AsyncMock(return_value=mock_client),
+            ),
+            patch(
+                "syntara.workflow_runtime.engines.temporal.services.temporal_worker.Worker",
+                return_value=mock_worker,
+            ),
+        ):
+            await service.start()
+
+    @pytest.mark.asyncio
+    async def test_worker_task_crash_sets_failure_state(self) -> None:
+        """A crashed poller task is recorded as a failure."""
+        service = self._make_service()
+
+        async def failing_run() -> None:
+            msg = "poller crashed"
+            raise RuntimeError(msg)
+
+        await self._start_with_run(service, failing_run)
+
+        await asyncio.wait_for(service.wait_until_failed(), timeout=2.0)
+        assert service.worker_failed
+
+    @pytest.mark.asyncio
+    async def test_worker_task_clean_exit_sets_failure_state(self) -> None:
+        """A poller task that returns without being cancelled is also a failure."""
+        service = self._make_service()
+
+        async def returning_run() -> None:
+            return
+
+        await self._start_with_run(service, returning_run)
+
+        await asyncio.wait_for(service.wait_until_failed(), timeout=2.0)
+        assert service.worker_failed
+
+    @pytest.mark.asyncio
+    async def test_worker_task_failure_is_logged_with_exception(self) -> None:
+        """The failure log carries the actual exception of the dead poller task."""
+        service = self._make_service()
+
+        async def failing_run() -> None:
+            await asyncio.sleep(0)
+            msg = "poller crashed"
+            raise RuntimeError(msg)
+
+        with patch("syntara.workflow_runtime.engines.temporal.services.temporal_worker.logger") as mock_logger:
+            await self._start_with_run(service, failing_run)
+            await asyncio.wait_for(service.wait_until_failed(), timeout=2.0)
+
+            failure_calls = [
+                c for c in mock_logger.error.call_args_list if c.args and c.args[0] == "temporal_worker_task_failed"
+            ]
+            assert failure_calls, "expected a temporal_worker_task_failed error log"
+            assert failure_calls[0].kwargs["task_queue"] == "test-queue"
+            assert isinstance(failure_calls[0].kwargs["exc_info"], RuntimeError)
+
+    @pytest.mark.asyncio
+    async def test_stop_does_not_mask_recorded_failure(self) -> None:
+        """stop() must not re-raise the poller exception once it is recorded.
+
+        The lifecycle exits the process non-zero on a dead poller; a duplicate
+        exception from stop() would mask that exit during the shutdown path.
+        """
+        service = self._make_service()
+
+        async def failing_run() -> None:
+            await asyncio.sleep(0)
+            msg = "Worker error"
+            raise RuntimeError(msg)
+
+        await self._start_with_run(service, failing_run)
+        await asyncio.wait_for(service.wait_until_failed(), timeout=2.0)
+
+        # Must not raise: the failure was already surfaced by the done callback.
+        await service.stop()
+
+        assert service._worker_task is None
+
+    @pytest.mark.asyncio
+    async def test_graceful_shutdown_is_not_a_failure(self) -> None:
+        """Cancelling the poller via stop() is a normal shutdown, not a failure."""
+        service = self._make_service()
+
+        started = asyncio.Event()
+
+        async def blocking_run() -> None:
+            started.set()
+            await asyncio.sleep(100)
+
+        await self._start_with_run(service, blocking_run)
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+
+        await service.stop()
+
+        assert not service.worker_failed
 
 
 class TestGlobalWorkerManagement:
