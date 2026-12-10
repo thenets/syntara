@@ -14,8 +14,10 @@ Validation is a chain of checks:
    ``ActivityExecution`` of the source execution *or* a sanitized replacement
    for one, *and* a node in the retained workflow version that ran.
 3. **Converge-mootness guard** — failure points feeding an already-completed
-   converge node are rejected (the workflow moved past those branches); a
-   failed converge keeps its branch failures as candidates.
+   converge node are moot (the workflow moved past those branches); a
+   failed converge keeps its branch failures as candidates. An explicit
+   selection that names a mooted point rejects; the default selection
+   drops mooted points and retries the failures that still matter.
 4. **Retained-version guard** — retry always runs against the exact
    workflow version captured when the original run started
    (``source.workflow_version_id``). There is no comparison against the
@@ -309,14 +311,14 @@ def _converge_completed_for_path(
     return False
 
 
-def _converge_reason(
+def _converge_mooted_points(
     snapshot_def: dict[str, Any],
     normalized: list[str],
     failed_activities: Sequence[ActivityExecution],
     completed: Sequence[ActivityExecution],
     successors: dict[str, set[str]] | None = None,
-) -> str | None:
-    """Reject points whose matching loop occurrence already passed a converge.
+) -> dict[str, list[str]]:
+    """Mooted point ids mapped to the completed converge nodes that supersede them.
 
     A completed converge met its threshold without the selected occurrence, so
     restarting it is moot. Loop body occurrences are matched by their Temporal
@@ -328,7 +330,7 @@ def _converge_reason(
     by_id = {node["id"]: node for node in nodes if "id" in node}
     if successors is None:
         successors = build_successors(snapshot_def)
-    mooted: list[str] = []
+    mooted: dict[str, list[str]] = {}
     for point in normalized:
         nearest = _nearest_downstream_converges(successors, by_id, point)
         if not nearest:
@@ -347,13 +349,19 @@ def _converge_reason(
         if all(
             all(_converge_completed_for_path(converge, path, completed) for converge in nearest) for path in point_paths
         ):
-            mooted.extend(f"{point} (converge {converge} already completed)" for converge in nearest)
-    if mooted:
-        return (
-            "failure points feed an already-completed converge node "
-            f"({', '.join(mooted)}); the workflow already moved past these branches"
-        )
-    return None
+            mooted[point] = nearest
+    return mooted
+
+
+def _converge_reason(mooted: dict[str, list[str]]) -> str:
+    """Rejection reason for a selection that still names mooted points."""
+    details = ", ".join(
+        f"{point} (converge {converge} already completed)" for point in mooted for converge in mooted[point]
+    )
+    return (
+        "failure points feed an already-completed converge node "
+        f"({details}); the workflow already moved past these branches"
+    )
 
 
 def _retry_path_refs(definition: dict[str, Any], retry_path: set[str]) -> dict[str, set[FieldPath]]:
@@ -658,29 +666,51 @@ def _retry_selection_reason(
     )
     # Report a missing retained-version node before converge mootness: the version
     # error explains why this retry cannot use its source graph at all.
-    reason = version_reason or _converge_reason(snapshot_def, normalized, failed_activities, completed, successors)
-    if reason is None:
-        reported_selection = sorted(
-            _eligible_points(
-                snapshot_def,
-                set(final_selection),
-                set(auto_included),
-                successors,
-                failed_ids=failed_ids,
-            )
-        )
-        # Only meaningful once the earlier guards have passed: overrides target
-        # failed nodes that re-execute, not starting points.
-        reason = _override_reason(
-            snapshot.workflow_definition if snapshot is not None else None,
-            reported_selection,
-            failed_ids,
-            set(sanitized),
-            overrides,
+    if version_reason is not None:
+        return version_reason, normalized, sanitized, auto_included, False
+
+    mooted = _converge_mooted_points(snapshot_def, normalized, failed_activities, completed, successors)
+    if mooted:
+        reason = _converge_reason(mooted)
+        if not is_default_selection:
+            return reason, normalized, sanitized, auto_included, False
+        # The default selection covers every failed node without the caller
+        # choosing any of them, so drop the mooted ones and keep validating
+        # the failures the workflow has not moved past yet.
+        retained = [point for point in normalized if point not in mooted]
+        if not retained:
+            return reason, normalized, sanitized, auto_included, False
+        normalized = retained
+        version_reason, sanitized, auto_included, final_selection = _version_reason(
+            normalized,
+            snapshot,
+            completed_outputs,
             successors,
+            sanitized_expansion_seeds=None,
         )
-        return reason, reported_selection, sanitized, auto_included, True
-    return reason, normalized, sanitized, auto_included, False
+        if version_reason is not None:
+            return version_reason, normalized, sanitized, auto_included, False
+
+    reported_selection = sorted(
+        _eligible_points(
+            snapshot_def,
+            set(final_selection),
+            set(auto_included),
+            successors,
+            failed_ids=failed_ids,
+        )
+    )
+    # Only meaningful once the earlier guards have passed: overrides target
+    # failed nodes that re-execute, not starting points.
+    reason = _override_reason(
+        snapshot.workflow_definition if snapshot is not None else None,
+        reported_selection,
+        failed_ids,
+        set(sanitized),
+        overrides,
+        successors,
+    )
+    return reason, reported_selection, sanitized, auto_included, True
 
 
 def _retry_result_counts(
