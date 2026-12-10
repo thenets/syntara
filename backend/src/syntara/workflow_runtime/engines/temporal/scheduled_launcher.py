@@ -8,8 +8,9 @@ lifecycle so Temporal's schedule overlap policy (Skip/Buffer/etc.) applies
 to the actual work, not just the setup phase.
 """
 
+import re
 from collections.abc import Callable
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -28,7 +29,10 @@ with workflow.unsafe.imports_passed_through():
     from syntara.metrics.dependencies import get_metrics_recorder
     from syntara.metrics.types import MetricType
     from syntara.workflow_core.models import ActivityName
-    from syntara.workflow_runtime.engines.temporal.schedule_parser import build_schedule_id
+    from syntara.workflow_runtime.engines.temporal.schedule_parser import (
+        build_schedule_execution_workflow_id,
+        build_schedule_id,
+    )
     from syntara.workflow_runtime.utils.workflow_metadata import build_workflow_metadata, resolve_user_display_name
     from syntara.workflows.exceptions import WorkflowNotPublishedError
     from syntara.workflows.models.execution import Execution, ExecutionStatus
@@ -41,6 +45,34 @@ with workflow.unsafe.imports_passed_through():
 # preparation, so 60 seconds provides ample headroom.
 _LAUNCHER_ACTIVITY_NAME = "setup_scheduled_execution"
 _LAUNCHER_ACTIVITY_TIMEOUT_SECONDS = 60
+
+# Temporal Schedules start each fire with the action's workflow ID plus the
+# nominal fire time appended as RFC3339 UTC (second resolution). The same
+# suffix is normalized away in workflow_auth._auth_workflow_id.
+_FIRE_TIME_SUFFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+
+
+def _nominal_fire_time(workflow_id: str, trigger_node_id: str, raw_workflow_id: str) -> datetime | None:
+    """Extract the nominal schedule fire time from a schedule-started workflow ID.
+
+    Args:
+        workflow_id: UUID of the workflow (as string), as passed to the launcher.
+        trigger_node_id: Trigger node ID, as passed to the launcher.
+        raw_workflow_id: Workflow ID under which the launcher is running.
+
+    Returns:
+        The nominal fire time this launcher run belongs to, or None if the
+        workflow ID carries no fire-time suffix (e.g. manual launcher start).
+
+    """
+    base_id = build_schedule_execution_workflow_id(workflow_id, trigger_node_id)
+    prefix = f"{base_id}-"
+    if not raw_workflow_id.startswith(prefix):
+        return None
+    suffix = raw_workflow_id[len(prefix) :]
+    if not _FIRE_TIME_SUFFIX_RE.fullmatch(suffix):
+        return None
+    return datetime.strptime(suffix, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
 
 
 @workflow.defn(name="scheduled_workflow_launcher")
@@ -156,9 +188,16 @@ class ScheduledExecutionLauncher:
         """
         workflow_id = UUID(workflow_id_str)
 
-        # Capture schedule timing from Temporal activity info
+        # Capture schedule timing from the Temporal activity context. The
+        # schedule's nominal fire time travels on the launcher's workflow ID
+        # (Temporal appends it on each fire), so buffered or caught-up fires
+        # record when the schedule was due, not when the launcher was
+        # dispatched. Without the suffix (manual start), fall back to the
+        # activity dispatch time.
         info = activity.info()
-        scheduled_at = info.scheduled_time
+        scheduled_at = _nominal_fire_time(workflow_id_str, trigger_node_id, info.workflow_id or "")
+        if scheduled_at is None:
+            scheduled_at = info.scheduled_time
         triggered_at = info.started_time
 
         logger.info(
