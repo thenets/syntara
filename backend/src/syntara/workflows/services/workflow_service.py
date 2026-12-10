@@ -13,6 +13,7 @@ from uuid import UUID, uuid4
 
 import structlog
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm.exc import StaleDataError
 from sqlmodel import col, func, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -1724,12 +1725,16 @@ class WorkflowService(UserReferenceResolverMixin, BaseService):
             workflow_id: UUID of workflow to delete
 
         Raises:
-            WorkflowNotFoundError: If workflow not found
+            WorkflowNotFoundError: If workflow not found, or a concurrent
+                request already deleted it (the loser of the race)
             BuiltinWorkflowDeleteError: If workflow is a built-in
             WorkflowHasActiveExecutionsError: If workflow has non-terminal executions
 
         """
-        workflow = await self.get_workflow_by_id(workflow_id)
+        # Lock the row so concurrent DELETEs serialize: the losing request
+        # finds the row gone here and reports not-found instead of failing
+        # on a stale row later in the delete.
+        workflow = await self._get_workflow_for_update(workflow_id)
 
         if workflow.is_builtin:
             raise BuiltinWorkflowDeleteError(workflow.name)
@@ -1765,7 +1770,13 @@ class WorkflowService(UserReferenceResolverMixin, BaseService):
         # (constraint: is_enabled must be False when published_version_id is NULL)
         workflow.published_version_id = None
         workflow.is_enabled = False
-        await self.session.flush()
+        try:
+            await self.session.flush()
+        except StaleDataError as exc:
+            # The row was hard-deleted by a concurrent request after this
+            # session loaded it, so the UPDATE matched zero rows; report the
+            # workflow as gone rather than surfacing an internal error.
+            raise WorkflowNotFoundError(workflow_id) from exc
 
         # Hard delete — versions and executions cascade via DB FK
         await self.session.delete(workflow)
