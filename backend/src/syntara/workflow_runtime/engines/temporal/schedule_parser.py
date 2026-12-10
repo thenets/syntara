@@ -5,7 +5,7 @@ expressions) into Temporal SDK ``ScheduleSpec`` and ``SchedulePolicy``
 objects used to create and manage Temporal Schedules.
 """
 
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from temporalio.client import (
@@ -96,8 +96,24 @@ def parse_iso8601_interval(interval: str, tz: str | None = None) -> ScheduleSpec
         )
 
     if parsed.duration is None:
-        msg = f"Invalid ISO 8601 repeating interval: '{interval}'"
-        raise SafeValueError(msg)
+        # Run-once form (R1/<start>): a single occurrence at start_at.
+        # Temporal requires a non-zero interval, so use a nominal one and
+        # bound the spec so only that occurrence can fire. Interval-based
+        # candidates are whole-second times (epoch + n*every + phase, all
+        # truncated to seconds), so a start with sub-second precision can
+        # never itself be a candidate; extend the end bound to the next
+        # whole second (in absolute time) so the first candidate at or
+        # after the start still fires — once, and never earlier than the
+        # requested start.
+        end_at = parsed.start_at
+        if end_at.microsecond:
+            end_at = end_at.astimezone(UTC).replace(microsecond=0) + timedelta(seconds=1)
+        return ScheduleSpec(
+            intervals=[ScheduleIntervalSpec(every=timedelta(seconds=1))],
+            start_at=parsed.start_at,
+            end_at=end_at,
+            time_zone_name=tz or "UTC",
+        )
 
     return ScheduleSpec(
         intervals=[ScheduleIntervalSpec(every=parsed.duration)],

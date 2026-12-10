@@ -178,7 +178,10 @@ class ParsedInterval:
     """Structured, Temporal-free result of parsing an ISO 8601 repeating interval.
 
     Exactly one of ``duration`` (fixed-length) or ``calendar_months``
-    (calendar-based, from years/months) is set.
+    (calendar-based, from years/months) is set for repeating intervals.
+    For the run-once form (``R1/<start>/<duration>``) both are None: the
+    duration never advances the schedule, so only the single occurrence at
+    ``start_at`` matters.
     """
 
     start_at: datetime
@@ -193,9 +196,10 @@ def parse_iso8601_repeating_interval(interval: str) -> ParsedInterval:
     Supports formats:
     - ``R/<start>/<duration>`` — repeat indefinitely from start
     - ``R/<start>/<duration>/<end>`` — repeat from start until end
+    - ``R1/<start>/<duration>`` — run once at the start datetime
 
-    Finite repetition counts (e.g. ``R1``, ``R5``) are not supported.
-    Use an end date to limit the number of executions.
+    Finite repetition counts other than the run-once ``R1`` (e.g. ``R5``)
+    are not supported. Use an end date to limit the number of executions.
 
     Durations containing months or years (e.g. P1M, P1Y) must be
     representable as a calendar step (1, 2, 3, 4, 6, or 12 months) and may
@@ -218,7 +222,7 @@ def parse_iso8601_repeating_interval(interval: str) -> ParsedInterval:
 
     repetitions_str, start_str, duration_str, end_str = match.groups()
 
-    if repetitions_str:
+    if repetitions_str and int(repetitions_str) != 1:
         msg = (
             f"Finite repetition count R{repetitions_str} is not supported. "
             "Set an end date to limit the number of executions."
@@ -227,6 +231,17 @@ def parse_iso8601_repeating_interval(interval: str) -> ParsedInterval:
 
     start_at = _parse_iso_datetime(start_str)
     end_at = _parse_iso_datetime(end_str) if end_str else None
+
+    if repetitions_str:
+        # R1 is the run-once form: a single occurrence at start_at. The
+        # duration never advances the schedule (the visual builder emits a
+        # zero PT0S duration for its "does not repeat" default), so only the
+        # basic ISO 8601 shape of the duration is checked here.
+        duration_match = _DURATION_PATTERN.match(duration_str)
+        if not duration_match or not any(duration_match.groups()):
+            msg = f"Invalid ISO 8601 duration: '{duration_str}'"
+            raise SafeValueError(msg)
+        return ParsedInterval(start_at=start_at, end_at=end_at, duration=None, calendar_months=None)
 
     years, months, has_fixed = _has_calendar_components(duration_str)
     if years or months:

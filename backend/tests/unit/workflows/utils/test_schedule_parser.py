@@ -125,9 +125,45 @@ class TestParseISO8601Interval:
         assert spec.time_zone_name == "UTC"
 
     async def test_finite_repetition_rejected(self) -> None:
-        """Finite repetition counts are not supported."""
+        """Finite repetition counts other than run-once (e.g. R2) are not supported."""
         with pytest.raises(SafeValueError, match="not supported"):
-            parse_iso8601_interval("R1/2024-01-01T10:00:00Z/P1D")
+            parse_iso8601_interval("R2/2024-01-01T10:00:00Z/P1D")
+
+    async def test_run_once_interval_single_occurrence(self) -> None:
+        """Run-once form R1/<start>/PT0S should build a spec bounded to the single start."""
+        spec = parse_iso8601_interval("R1/2024-01-01T10:00:00Z/PT0S")
+        expected_start = datetime(2024, 1, 1, 10, 0, tzinfo=UTC)
+        assert spec.start_at == expected_start
+        assert spec.end_at == expected_start
+        assert len(spec.intervals) == 1
+        assert spec.intervals[0].every > timedelta()
+
+    async def test_run_once_interval_with_nonzero_duration(self) -> None:
+        """R1 with any well-formed duration is still a single occurrence at start."""
+        spec = parse_iso8601_interval("R1/2024-01-01T10:00:00Z/P1D")
+        expected_start = datetime(2024, 1, 1, 10, 0, tzinfo=UTC)
+        assert spec.start_at == expected_start
+        assert spec.end_at == expected_start
+
+    async def test_run_once_interval_subsecond_start(self) -> None:
+        """Run-once start with sub-second precision must still fire once.
+
+        Interval-based candidates are whole-second times (epoch + n*every +
+        phase, truncated to seconds), so a sub-second start can never be a
+        candidate on its own; the end bound must extend to the next whole
+        second so the schedule fires exactly once, never earlier than the
+        requested start.
+        """
+        spec = parse_iso8601_interval("R1/2024-01-01T10:00:00.500Z/PT0S")
+        assert spec.start_at == datetime(2024, 1, 1, 10, 0, 0, 500000, tzinfo=UTC)
+        assert spec.end_at == datetime(2024, 1, 1, 10, 0, 1, tzinfo=UTC)
+        assert len(spec.intervals) == 1
+        assert spec.intervals[0].every > timedelta()
+
+    async def test_run_once_interval_timezone(self) -> None:
+        """Run-once spec should honour the requested timezone."""
+        spec = parse_iso8601_interval("R1/2024-01-01T10:00:00Z/PT0S", tz="Europe/Berlin")
+        assert spec.time_zone_name == "Europe/Berlin"
 
     async def test_mixed_calendar_duration_rejected(self) -> None:
         """P1Y2M (14 months) should be rejected as unrepresentable."""
@@ -296,6 +332,18 @@ class TestConfigToTemporalSchedule:
             }
         )
         assert policy.overlap == expected_overlap
+
+    async def test_run_once_interval_config(self) -> None:
+        """Run-once interval config should produce a single-occurrence spec."""
+        spec, _policy = config_to_temporal_schedule(
+            {
+                "schedule_type": "interval",
+                "interval": "R1/2024-01-01T00:00:00Z/PT0S",
+            }
+        )
+        expected_start = datetime(2024, 1, 1, 0, 0, tzinfo=UTC)
+        assert spec.start_at == expected_start
+        assert spec.end_at == expected_start
 
     async def test_rejects_unknown_schedule_type(self) -> None:
         """Unknown schedule_type should raise SafeValueError."""
