@@ -88,6 +88,13 @@ _CONNECTION_ERRORS = frozenset({RPCStatusCode.UNAVAILABLE, RPCStatusCode.DEADLIN
 _SEARCH_ATTR_PROPAGATION_TIMEOUT_SECONDS = 15.0
 _SEARCH_ATTR_PROPAGATION_POLL_SECONDS = 0.25
 
+# Connection-class failures while probing the search attribute are retried
+# briefly: a transient blip must not pin the feature-detection verdict for
+# the lifetime of the process (untagged schedules would then be invisible
+# to the attribute-query listing paths).
+_SEARCH_ATTR_TRANSIENT_ATTEMPTS = 3
+_SEARCH_ATTR_TRANSIENT_BACKOFF_SECONDS = 0.25
+
 
 async def _abort_schedule_delete(
     should_abort: Callable[[], Awaitable[bool]] | None,
@@ -220,62 +227,93 @@ def _start_shared_connect_locked(now: float) -> asyncio.Task[Client | None]:
     return task
 
 
+async def _register_or_confirm_search_attribute(client: Client) -> bool:
+    """Confirm or register the OrchestratorWorkflowId search attribute.
+
+    Returns True when the attribute is usable for server-side filtering and
+    False when the server maps it to an unexpected type (prefix scan
+    fallback). Transport-level failures raise RPCError to the caller.
+    """
+    settings = get_settings()
+    resp = await client.operator_service.list_search_attributes(
+        ListSearchAttributesRequest(namespace=settings.temporal_namespace),
+    )
+    attr_type = resp.custom_attributes.get(SA_ORCHESTRATOR_WORKFLOW_ID.name)
+    if attr_type == IndexedValueType.INDEXED_VALUE_TYPE_KEYWORD:
+        logger.info("OrchestratorWorkflowId search attribute already registered")
+        return True
+    if attr_type is not None:
+        logger.warning(
+            "OrchestratorWorkflowId has unexpected type, using prefix scan fallback",
+            type=attr_type,
+        )
+        return False
+
+    try:
+        await client.operator_service.add_search_attributes(
+            AddSearchAttributesRequest(
+                namespace=settings.temporal_namespace,
+                search_attributes={
+                    SA_ORCHESTRATOR_WORKFLOW_ID.name: IndexedValueType.INDEXED_VALUE_TYPE_KEYWORD,
+                },
+            ),
+        )
+    except RPCError as add_err:
+        if add_err.status != RPCStatusCode.ALREADY_EXISTS:
+            raise
+        logger.info("OrchestratorWorkflowId registered concurrently by another replica")
+    else:
+        logger.info("Registered OrchestratorWorkflowId search attribute")
+    return True
+
+
 async def _ensure_search_attribute(client: Client) -> bool:
     """Ensure the OrchestratorWorkflowId search attribute is registered in Temporal.
 
     Returns True if the attribute is available for server-side filtering,
     False if the Temporal server does not support it.  The result is cached
     for the lifetime of the client connection.
+
+    Connection-class errors (the server briefly unreachable or slow) are
+    retried with a short backoff; if they persist, the client cache is
+    invalidated and the error re-raised so no verdict is cached from an
+    outage. Only errors that show the server does not support custom
+    search attributes cache False.
     """
     global _search_attr_available  # noqa: PLW0603
 
     if _search_attr_available is not None:
         return _search_attr_available
 
-    try:
-        settings = get_settings()
-        resp = await client.operator_service.list_search_attributes(
-            ListSearchAttributesRequest(namespace=settings.temporal_namespace),
-        )
-        attr_type = resp.custom_attributes.get(SA_ORCHESTRATOR_WORKFLOW_ID.name)
-        if attr_type == IndexedValueType.INDEXED_VALUE_TYPE_KEYWORD:
-            _search_attr_available = True
-            logger.info("OrchestratorWorkflowId search attribute already registered")
-            return True
-        if attr_type is not None:
-            logger.warning(
-                "OrchestratorWorkflowId has unexpected type, using prefix scan fallback",
-                type=attr_type,
-            )
-            _search_attr_available = False
-            return False
-
+    attempt = 1
+    while True:
         try:
-            await client.operator_service.add_search_attributes(
-                AddSearchAttributesRequest(
-                    namespace=settings.temporal_namespace,
-                    search_attributes={
-                        SA_ORCHESTRATOR_WORKFLOW_ID.name: IndexedValueType.INDEXED_VALUE_TYPE_KEYWORD,
-                    },
-                ),
-            )
-        except RPCError as add_err:
-            if add_err.status != RPCStatusCode.ALREADY_EXISTS:
+            available = await _register_or_confirm_search_attribute(client)
+        except RPCError as e:
+            if e.status not in _CONNECTION_ERRORS:
+                _search_attr_available = False
+                logger.info(
+                    "Custom search attributes not available, using prefix scan fallback",
+                    error=str(e),
+                    status=e.status.name,
+                )
+                return False
+            if attempt >= _SEARCH_ATTR_TRANSIENT_ATTEMPTS:
+                # Do not cache a verdict from an outage: invalidate so the
+                # next caller reconnects and re-probes, and surface the error.
+                _invalidate_client_cache()
                 raise
-            logger.info("OrchestratorWorkflowId registered concurrently by another replica")
-        else:
-            logger.info("Registered OrchestratorWorkflowId search attribute")
-        _search_attr_available = True
-        return True
-
-    except RPCError as e:
-        _search_attr_available = False
-        logger.info(
-            "Custom search attributes not available, using prefix scan fallback",
-            error=str(e),
-            status=e.status.name,
-        )
-        return False
+            logger.debug(
+                "Transient error while probing search attributes, retrying",
+                error=str(e),
+                status=e.status.name,
+                attempt=attempt,
+            )
+            await asyncio.sleep(_SEARCH_ATTR_TRANSIENT_BACKOFF_SECONDS)
+            attempt += 1
+            continue
+        _search_attr_available = available
+        return available
 
 
 async def _connect_shared_client() -> Client | None:

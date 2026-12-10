@@ -784,16 +784,53 @@ class TestSearchAttributeRegistration:
         assert _mod._search_attr_available is False
 
     @pytest.mark.parametrize("status", [RPCStatusCode.UNAVAILABLE, RPCStatusCode.DEADLINE_EXCEEDED])
-    async def test_connection_errors_fall_back_to_prefix_scan(self, status: RPCStatusCode) -> None:
-        """Connection errors from operator service should fall back, not re-raise."""
+    async def test_persistent_connection_error_invalidates_and_reraises(self, status: RPCStatusCode) -> None:
+        """Persistent connection errors must re-raise without caching the fallback verdict."""
         client = _make_mock_client(
             list_raises=RPCError("conn error", status, b""),
         )
+        _mod._cached_client = object()
 
-        result = await _mod._ensure_search_attribute(client)
+        with (
+            patch.object(_mod, "_SEARCH_ATTR_TRANSIENT_BACKOFF_SECONDS", 0.0),
+            pytest.raises(RPCError),
+        ):
+            await _mod._ensure_search_attribute(client)
 
-        assert result is False
-        assert _mod._search_attr_available is False
+        assert _mod._search_attr_available is None
+        assert _mod._cached_client is None
+        assert client.operator_service.list_search_attributes.await_count == _mod._SEARCH_ATTR_TRANSIENT_ATTEMPTS
+
+    @pytest.mark.parametrize("status", [RPCStatusCode.UNAVAILABLE, RPCStatusCode.DEADLINE_EXCEEDED])
+    async def test_transient_list_error_is_retried(self, status: RPCStatusCode) -> None:
+        """A transient connection error must be retried, not cached as unavailable."""
+        client = _make_mock_client(search_attr_available=True)
+        ok_resp = client.operator_service.list_search_attributes.return_value
+        client.operator_service.list_search_attributes = AsyncMock(
+            side_effect=[RPCError("conn error", status, b""), ok_resp],
+        )
+
+        with patch.object(_mod, "_SEARCH_ATTR_TRANSIENT_BACKOFF_SECONDS", 0.0):
+            result = await _mod._ensure_search_attribute(client)
+
+        assert result is True
+        assert _mod._search_attr_available is True
+        assert client.operator_service.list_search_attributes.call_count == 2
+        client.operator_service.add_search_attributes.assert_not_called()
+
+    async def test_transient_add_error_is_retried(self) -> None:
+        """A transient connection error from add_search_attributes must be retried."""
+        client = _make_mock_client(search_attr_available=False)
+        client.operator_service.add_search_attributes = AsyncMock(
+            side_effect=[RPCError("conn error", RPCStatusCode.UNAVAILABLE, b""), None],
+        )
+
+        with patch.object(_mod, "_SEARCH_ATTR_TRANSIENT_BACKOFF_SECONDS", 0.0):
+            result = await _mod._ensure_search_attribute(client)
+
+        assert result is True
+        assert _mod._search_attr_available is True
+        assert client.operator_service.add_search_attributes.call_count == 2
 
     async def test_wrong_type_falls_back(self) -> None:
         """Should fall back if OrchestratorWorkflowId exists with wrong type."""
@@ -836,18 +873,22 @@ class TestSearchAttributeRegistration:
         assert _mod._search_attr_available is False
 
     @pytest.mark.parametrize("status", [RPCStatusCode.UNAVAILABLE, RPCStatusCode.DEADLINE_EXCEEDED])
-    async def test_add_connection_error_falls_back(self, status: RPCStatusCode) -> None:
-        """Connection error from add_search_attributes should fall back, not re-raise."""
+    async def test_persistent_add_connection_error_invalidates_and_reraises(self, status: RPCStatusCode) -> None:
+        """Persistent connection errors from add_search_attributes must not cache a verdict."""
         client = _make_mock_client(search_attr_available=False)
         client.operator_service = _make_mock_operator_service(
             attr_registered=False,
             add_raises=RPCError("conn error", status, b""),
         )
 
-        result = await _mod._ensure_search_attribute(client)
+        with (
+            patch.object(_mod, "_SEARCH_ATTR_TRANSIENT_BACKOFF_SECONDS", 0.0),
+            pytest.raises(RPCError),
+        ):
+            await _mod._ensure_search_attribute(client)
 
-        assert result is False
-        assert _mod._search_attr_available is False
+        assert _mod._search_attr_available is None
+        assert client.operator_service.add_search_attributes.await_count == _mod._SEARCH_ATTR_TRANSIENT_ATTEMPTS
 
 
 class TestListWorkflowSchedulesOptimized:
@@ -977,6 +1018,33 @@ def _unmapped_search_attribute_error() -> RPCError:
 
 class TestCreateScheduleWithSearchAttributes:
     """Tests for _create_or_update_schedule with search attributes."""
+
+    async def test_create_tags_schedule_after_transient_search_attr_error(self) -> None:
+        """A transient operator error during feature detection must not leave the schedule untagged."""
+        client = _make_mock_client(search_attr_available=True)
+        ok_resp = client.operator_service.list_search_attributes.return_value
+        client.operator_service.list_search_attributes = AsyncMock(
+            side_effect=[
+                RPCError("conn error", RPCStatusCode.UNAVAILABLE, b""),
+                ok_resp,
+            ],
+        )
+        service = ScheduledTriggerService(temporal_client=client)
+        definition = _make_workflow_definition(triggers=[_make_scheduled_trigger("trigger_1")])
+
+        with patch.object(_mod, "_SEARCH_ATTR_TRANSIENT_BACKOFF_SECONDS", 0.0):
+            await service.sync_scheduled_triggers(
+                workflow_id="wf-123",
+                workflow_definition=definition,
+            )
+
+        call_kwargs = client.create_schedule.call_args[1]
+        search_attrs = call_kwargs["search_attributes"]
+        assert isinstance(search_attrs, TypedSearchAttributes)
+        pairs = list(search_attrs)
+        assert len(pairs) == 1
+        assert pairs[0].key.name == "OrchestratorWorkflowId"
+        assert pairs[0].value == "wf-123"
 
     async def test_create_passes_search_attributes(self) -> None:
         """Should pass TypedSearchAttributes with OrchestratorWorkflowId to create_schedule."""
