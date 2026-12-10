@@ -7,6 +7,7 @@ Tests the TemporalWorkerService class and global worker management functions.
 
 import asyncio
 from collections.abc import Coroutine
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -124,6 +125,7 @@ class TestTemporalWorkerServiceStart:
             await asyncio.sleep(0)
 
         mock_worker.run = mock_run
+        mock_worker.shutdown = AsyncMock()
 
         # Track if create_task was called
         create_task_called = False
@@ -355,6 +357,51 @@ class TestTemporalWorkerServiceStart:
             assert kwargs["max_concurrent_activities"] == 50
 
     @pytest.mark.asyncio
+    async def test_start_passes_graceful_shutdown_timeout_to_worker(self) -> None:
+        """The drain window must reach the Temporal SDK worker constructor.
+
+        Without it the SDK grants in-flight activities no time to finish on
+        shutdown, permanently failing activities that do not retry.
+        """
+        service = TemporalWorkerService(
+            temporal_address="test-address",
+            namespace="test-namespace",
+            task_queue="test-queue",
+            graceful_shutdown_timeout=12.5,
+        )
+
+        assert service.graceful_shutdown_timeout == 12.5
+
+        mock_client = MagicMock()
+        mock_worker = MagicMock()
+
+        async def mock_run() -> None:
+            await asyncio.sleep(0)
+
+        mock_worker.run = mock_run
+
+        original_create_task = asyncio.create_task
+
+        def mock_create_task(coro: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
+            return original_create_task(coro)
+
+        with (
+            patch(
+                "syntara.workflow_runtime.engines.temporal.services.temporal_worker.Client.connect",
+                new=AsyncMock(return_value=mock_client),
+            ),
+            patch(
+                "syntara.workflow_runtime.engines.temporal.services.temporal_worker.Worker", return_value=mock_worker
+            ) as mock_worker_class,
+            patch("asyncio.create_task", side_effect=mock_create_task),
+        ):
+            await service.start()
+
+            mock_worker_class.assert_called_once()
+            _, kwargs = mock_worker_class.call_args
+            assert kwargs["graceful_shutdown_timeout"] == timedelta(seconds=12.5)
+
+    @pytest.mark.asyncio
     async def test_start_client_connection_failure(self) -> None:
         """Test handling of client connection failure."""
         service = TemporalWorkerService(
@@ -419,6 +466,101 @@ class TestTemporalWorkerServiceStop:
         await service.stop()
 
     @pytest.mark.asyncio
+    async def test_stop_drains_in_flight_activity_via_graceful_shutdown(self) -> None:
+        """stop() must drain in-flight activities instead of cancelling the run task.
+
+        Activities that do not retry fail permanently when cancelled mid-flight,
+        so stop() has to go through the worker's graceful shutdown: the run task
+        keeps polling until shutdown starts and the in-flight activity is given
+        the drain window to finish.
+        """
+        service = TemporalWorkerService(
+            temporal_address="test-address", namespace="test-namespace", task_queue="test-queue"
+        )
+
+        drain_released = asyncio.Event()
+        shutdown_started = asyncio.Event()
+        shutdown_calls: list[bool] = []
+
+        async def in_flight_activity() -> None:
+            # A no-retry activity: it only completes if the worker drains
+            # gracefully before stopping.
+            await drain_released.wait()
+
+        in_flight_task = asyncio.create_task(in_flight_activity())
+
+        async def mock_run() -> None:
+            # run() keeps processing tasks until the shutdown marker is set.
+            await shutdown_started.wait()
+
+        run_task = asyncio.create_task(mock_run())
+
+        async def mock_shutdown() -> None:
+            shutdown_calls.append(True)
+            shutdown_started.set()
+            # Drain: give the in-flight activity time to finish before the
+            # shutdown completes.
+            drain_released.set()
+            await in_flight_task
+
+        mock_worker = MagicMock()
+        mock_worker.run = mock_run
+        mock_worker.shutdown = mock_shutdown
+        service.worker = mock_worker
+        service._worker_task = run_task
+
+        try:
+            await service.stop()
+
+            assert shutdown_calls, "stop() must trigger the worker's graceful shutdown"
+            assert in_flight_task.done(), "in-flight activity must complete during the drain window"
+            assert not in_flight_task.cancelled()
+            assert run_task.done(), "run task must finish during graceful shutdown"
+            assert not run_task.cancelled()
+            assert service._worker_task is None
+        finally:
+            for leftover_task in (in_flight_task, run_task):
+                if not leftover_task.done():
+                    leftover_task.cancel()
+
+    @pytest.mark.asyncio
+    async def test_stop_cancels_run_task_when_graceful_shutdown_hangs(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """stop() forces cancellation if the graceful shutdown never returns."""
+        monkeypatch.setattr(
+            syntara.workflow_runtime.engines.temporal.services.temporal_worker,
+            "_SHUTDOWN_FALLBACK_GRACE_SECONDS",
+            0.05,
+        )
+        service = TemporalWorkerService(
+            temporal_address="test-address",
+            namespace="test-namespace",
+            task_queue="test-queue",
+            graceful_shutdown_timeout=0.05,
+        )
+
+        shutdown_calls: list[bool] = []
+
+        async def mock_run() -> None:
+            await asyncio.sleep(100)
+
+        async def mock_shutdown() -> None:
+            shutdown_calls.append(True)
+            await asyncio.sleep(100)
+
+        mock_worker = MagicMock()
+        mock_worker.run = mock_run
+        mock_worker.shutdown = mock_shutdown
+        service.worker = mock_worker
+        run_task = asyncio.create_task(mock_run())
+        service._worker_task = run_task
+
+        await service.stop()
+
+        assert shutdown_calls, "stop() must attempt graceful shutdown before cancelling"
+        assert run_task.cancelled()
+        assert service._worker_task is None
+
+    @pytest.mark.asyncio
     async def test_stop_without_running_worker(self) -> None:
         """Test stopping when no worker is running."""
         service = TemporalWorkerService(
@@ -475,11 +617,18 @@ class TestTemporalWorkerServiceContextManager:
 
         mock_client = MagicMock()
         mock_worker = MagicMock()
-        mock_worker.run = AsyncMock()
 
-        # Create a real asyncio task for the worker
+        # run() keeps processing until shutdown completes, like the real worker
+        worker_stopped = asyncio.Event()
+
         async def mock_worker_run() -> None:
-            await asyncio.sleep(100)  # Long-running task
+            await worker_stopped.wait()
+
+        async def mock_worker_shutdown() -> None:
+            worker_stopped.set()
+
+        mock_worker.run = mock_worker_run
+        mock_worker.shutdown = mock_worker_shutdown
 
         with (
             patch(
@@ -490,9 +639,6 @@ class TestTemporalWorkerServiceContextManager:
                 "syntara.workflow_runtime.engines.temporal.services.temporal_worker.Worker", return_value=mock_worker
             ),
         ):
-            # Override the worker.run to return our mock task
-            mock_worker.run.return_value = None
-
             async with service as worker:
                 # Manually set a real task for testing
                 service._worker_task = asyncio.create_task(mock_worker_run())
@@ -514,11 +660,18 @@ class TestTemporalWorkerServiceContextManager:
 
         mock_client = MagicMock()
         mock_worker = MagicMock()
-        mock_worker.run = AsyncMock()
 
-        # Create a real asyncio task for the worker
+        # run() keeps processing until shutdown completes, like the real worker
+        worker_stopped = asyncio.Event()
+
         async def mock_worker_run() -> None:
-            await asyncio.sleep(100)  # Long-running task
+            await worker_stopped.wait()
+
+        async def mock_worker_shutdown() -> None:
+            worker_stopped.set()
+
+        mock_worker.run = mock_worker_run
+        mock_worker.shutdown = mock_worker_shutdown
 
         async def run_service_with_error() -> None:
             """Run service and raise an error for testing exception handling."""
@@ -537,9 +690,6 @@ class TestTemporalWorkerServiceContextManager:
                 "syntara.workflow_runtime.engines.temporal.services.temporal_worker.Worker", return_value=mock_worker
             ),
         ):
-            # Override the worker.run to return our mock task
-            mock_worker.run.return_value = None
-
             # Test that exception is raised and cleanup still happens
             with pytest.raises(ValueError, match="Test error"):
                 await run_service_with_error()
@@ -654,6 +804,61 @@ class TestGlobalWorkerManagement:
             assert kwargs["max_concurrent_activities"] == 10
 
         syntara.workflow_runtime.engines.temporal.services.temporal_worker._get_worker_registry().set_worker(None)
+
+    @pytest.mark.asyncio
+    async def test_start_worker_forwards_graceful_shutdown_timeout_from_settings(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The configured drain window must reach the Worker constructor.
+
+        If start_worker() stopped forwarding the setting, every worker would
+        silently fall back to the constructor default and the environment
+        override would be ignored.
+        """
+        from syntara.core.config.base import get_settings
+
+        # Reset global worker state
+        syntara.workflow_runtime.engines.temporal.services.temporal_worker._get_worker_registry().set_worker(None)
+        monkeypatch.setenv("APP_WORKER_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS", "17")
+        get_settings.cache_clear()
+
+        mock_client = MagicMock()
+        mock_worker = MagicMock()
+
+        async def mock_run() -> None:
+            await asyncio.sleep(0)
+
+        mock_worker.run = mock_run
+
+        original_create_task = asyncio.create_task
+
+        def mock_create_task(coro: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
+            return original_create_task(coro)
+
+        try:
+            with (
+                patch(
+                    "syntara.workflow_runtime.engines.temporal.services.temporal_worker.Client.connect",
+                    new=AsyncMock(return_value=mock_client),
+                ),
+                patch(
+                    "syntara.workflow_runtime.engines.temporal.services.temporal_worker.Worker",
+                    return_value=mock_worker,
+                ) as mock_worker_class,
+                patch("asyncio.create_task", side_effect=mock_create_task),
+            ):
+                await start_worker(
+                    temporal_address="test.temporal.io:7233",
+                    namespace="test",
+                    task_queue="test-queue",
+                )
+
+                mock_worker_class.assert_called_once()
+                _, kwargs = mock_worker_class.call_args
+                assert kwargs["graceful_shutdown_timeout"] == timedelta(seconds=17)
+        finally:
+            syntara.workflow_runtime.engines.temporal.services.temporal_worker._get_worker_registry().set_worker(None)
+            get_settings.cache_clear()
 
     @pytest.mark.asyncio
     async def test_start_worker_already_running(self) -> None:

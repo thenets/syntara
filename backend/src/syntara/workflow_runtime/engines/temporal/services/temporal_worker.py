@@ -7,6 +7,7 @@ The worker connects to the Temporal server and processes tasks from configured q
 import asyncio
 import types
 from collections.abc import Callable
+from datetime import timedelta
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Self
 
@@ -46,6 +47,10 @@ if TYPE_CHECKING:
 
 logger = structlog.stdlib.get_logger(__name__)
 
+# Extra time, on top of the drain window, that stop() gives the SDK to finish
+# stopping pollers and thread pools before it forces a task cancellation.
+_SHUTDOWN_FALLBACK_GRACE_SECONDS = 10.0
+
 
 class TemporalWorkerService:
     """Service for managing Temporal worker lifecycle."""
@@ -59,6 +64,7 @@ class TemporalWorkerService:
         max_cached_workflows: int = 20,
         max_concurrent_workflow_tasks: int = 50,
         max_concurrent_activities: int = 50,
+        graceful_shutdown_timeout: float = 30.0,
     ) -> None:
         """Initialize Temporal worker service.
 
@@ -77,6 +83,9 @@ class TemporalWorkerService:
             max_concurrent_activities: Maximum concurrent activity executions. When the limit is
                 reached, new activity tasks queue in Temporal and wait for a slot. Standard
                 Temporal queuing behavior — no failures, just backpressure.
+            graceful_shutdown_timeout: Seconds in-flight activities are given to finish when
+                the worker stops before they are cancelled. Activities that do not retry
+                fail permanently when cancelled mid-flight.
 
         """
         self.temporal_address = temporal_address
@@ -86,6 +95,7 @@ class TemporalWorkerService:
         self.max_cached_workflows = max_cached_workflows
         self.max_concurrent_workflow_tasks = max_concurrent_workflow_tasks
         self.max_concurrent_activities = max_concurrent_activities
+        self.graceful_shutdown_timeout = graceful_shutdown_timeout
         concurrency = self._build_concurrency_config()
         logger.info("worker_concurrency_configured", **concurrency)
         workflow_thread_pool = self.max_concurrent_workflow_tasks
@@ -177,6 +187,7 @@ class TemporalWorkerService:
             logger.debug("worker_max_cached_workflows", value=self.max_cached_workflows)
             logger.debug("worker_max_concurrent_workflow_tasks", value=self.max_concurrent_workflow_tasks)
             logger.debug("worker_max_concurrent_activities", value=self.max_concurrent_activities)
+            logger.debug("worker_graceful_shutdown_timeout", value=self.graceful_shutdown_timeout)
             self.worker = Worker(
                 self.client,
                 task_queue=self.task_queue,
@@ -190,6 +201,7 @@ class TemporalWorkerService:
                 max_cached_workflows=self.max_cached_workflows,
                 max_concurrent_workflow_tasks=self.max_concurrent_workflow_tasks,
                 max_concurrent_activities=self.max_concurrent_activities,
+                graceful_shutdown_timeout=timedelta(seconds=self.graceful_shutdown_timeout),
             )
 
             # Start worker in background task
@@ -229,8 +241,24 @@ class TemporalWorkerService:
         if self._worker_task:
             logger.info("Stopping Temporal worker...")
 
-            # Cancel the worker task
-            self._worker_task.cancel()
+            if self.worker is not None:
+                # Graceful drain: the SDK lets in-flight activities finish within
+                # the worker's graceful shutdown timeout instead of cancelling them.
+                # This matters for activities that do not retry — a hard cancel fails
+                # them permanently. An outer timeout guards against a shutdown that
+                # never completes (e.g. a run task that already died).
+                fallback_timeout = self.graceful_shutdown_timeout + _SHUTDOWN_FALLBACK_GRACE_SECONDS
+                try:
+                    await asyncio.wait_for(self.worker.shutdown(), timeout=fallback_timeout)
+                except TimeoutError:
+                    logger.warning(
+                        "Graceful shutdown timed out, cancelling worker task",
+                        timeout_seconds=fallback_timeout,
+                    )
+                    self._worker_task.cancel()
+            else:
+                # No worker instance: nothing to drain, cancel the task directly.
+                self._worker_task.cancel()
 
             try:
                 await self._worker_task
@@ -350,6 +378,7 @@ async def start_worker(
         max_concurrent_activities=(
             max_concurrent_activities if max_concurrent_activities is not None else settings.max_concurrent_activities
         ),
+        graceful_shutdown_timeout=settings.worker_graceful_shutdown_timeout_seconds,
     )
 
     logger.info("temporal_worker_service_created")
@@ -359,6 +388,7 @@ async def start_worker(
     logger.info("temporal_worker_max_cached_workflows", value=worker_service.max_cached_workflows)
     logger.info("temporal_worker_max_concurrent_workflow_tasks", value=worker_service.max_concurrent_workflow_tasks)
     logger.info("temporal_worker_max_concurrent_activities", value=worker_service.max_concurrent_activities)
+    logger.info("temporal_worker_graceful_shutdown_timeout", value=worker_service.graceful_shutdown_timeout)
     logger.info("temporal_worker_config_complete")
 
     await worker_service.start()
