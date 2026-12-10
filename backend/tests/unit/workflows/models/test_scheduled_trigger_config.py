@@ -241,6 +241,40 @@ class TestCronExpressionValidation:
             )
 
 
+class TestCronListItemsWithSteps:
+    """Each comma-separated item is validated on its own, like standard cron.
+
+    Standard cron lets every list item be a wildcard, a number, or a range,
+    each with its own optional /n step (e.g. ``8-18/2,22`` or ``*/20,5``),
+    and a step is not itself a field value so it may exceed the field range
+    (e.g. ``*/24`` hours fires only at midnight).
+    """
+
+    @pytest.mark.parametrize(
+        "cron",
+        [
+            "0 8-18/2,22 * * 1-5",
+            "*/20,5 * * * *",
+            "10-40/10,5 * * * *",
+            "0 */24 * * *",
+            "*/60 * * * *",
+            "0 9 */60 * *",
+        ],
+    )
+    async def test_accepts_standard_step_and_list_forms(self, cron: str) -> None:
+        """Per-item steps, wildcards in lists, and large steps must be accepted."""
+        config = ScheduledTriggerConfig(schedule_type=ScheduleType.CRON, cron=cron)
+        assert config.cron == cron
+
+    async def test_rejects_out_of_range_base_in_stepped_item(self) -> None:
+        """A stepped item's base values are still bound by the field range."""
+        with pytest.raises((ValidationError, ValueError), match="hour"):
+            ScheduledTriggerConfig(
+                schedule_type=ScheduleType.CRON,
+                cron="0 8-25/2 * * *",
+            )
+
+
 class TestTimezoneValidation:
     """Tests for timezone field validation."""
 
