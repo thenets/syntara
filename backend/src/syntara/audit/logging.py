@@ -30,10 +30,10 @@ logger = structlog.stdlib.get_logger(__name__)
 def configure_audit_logging() -> None:
     """Configure the dedicated audit stdout logger.
 
-    Sets up the "syntara.audit" logger with a stdout handler at NOTSET level and
-    propagate=False, ensuring audit events are always written to stdout regardless
-    of the application's configured log level and without duplicating to the root
-    logger.
+    Sets up the "syntara.audit" logger with an explicit DEBUG level, a stdout
+    handler at NOTSET level and propagate=False, ensuring audit events are always
+    written to stdout regardless of the application's configured log level and
+    without duplicating to the root logger.
 
     Called by core.logging.lifecycle during startup.
     """
@@ -49,8 +49,10 @@ def configure_audit_logging() -> None:
     # Always attach stdout handler
     audit_otel_logger.addHandler(stdout_handler)
 
-    # Set NOTSET level to ensure all audit events emit
-    audit_otel_logger.setLevel(logging.NOTSET)
+    # Set an explicit DEBUG level so the logger never inherits the application/
+    # root log level — NOTSET would mean "inherit", and audit events emitted at
+    # INFO would be dropped when the application runs at WARNING or above.
+    audit_otel_logger.setLevel(logging.DEBUG)
 
     # Prevent propagation to avoid duplicate logs in the root logger
     # (stdout_handler already writes to stdout, we don't need root logger to do it again)
