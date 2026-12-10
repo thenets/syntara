@@ -10,6 +10,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import Select
+from sqlalchemy.exc import OperationalError
 from temporalio.api.enums.v1 import EventType
 from temporalio.client import WorkflowExecutionStatus, WorkflowQueryRejectedError
 from temporalio.exceptions import ApplicationError
@@ -1091,6 +1092,83 @@ class TestHandleEventPostProcessing:
 
             mock_sync.assert_not_called()
             assert result is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "event_type",
+        [
+            EventType.EVENT_TYPE_ACTIVITY_TASK_STARTED,
+            EventType.EVENT_TYPE_ACTIVITY_TASK_COMPLETED,
+            EventType.EVENT_TYPE_ACTIVITY_TASK_FAILED,
+            EventType.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT,
+            EventType.EVENT_TYPE_ACTIVITY_TASK_CANCELED,
+        ],
+    )
+    async def test_sync_failure_restores_pre_event_cursor(self, event_type: int) -> None:
+        """A failed sync must leave the cursor before the event so the retry replays it."""
+        self.metadata.last_processed_event_id = 6
+        event = self._create_mock_event(event_type, event_id=9)
+
+        with patch.object(self.service, "_sync_activities_to_db", new_callable=AsyncMock) as mock_sync:
+            mock_sync.side_effect = OperationalError("commit", {}, Exception("connection dropped"))
+
+            with pytest.raises(OperationalError):
+                await self.service._handle_event_post_processing(event, self.metadata, self.mock_handle)
+
+            # The cursor must not advance past an event whose sync failed,
+            # otherwise the replay guard in _process_history_event skips it.
+            assert self.metadata.last_processed_event_id == 6
+
+    @pytest.mark.asyncio
+    async def test_sync_failure_restores_cursor_for_scheduled_loop_iteration(self) -> None:
+        """A failed loop-iteration sync must also leave the cursor before the event."""
+        self.metadata.last_processed_event_id = 6
+        event = self._create_mock_event(EventType.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED, event_id=9)
+
+        self.metadata.pending_activity_updates[9] = {
+            "activity_id": "script-1",
+            "status": ActivityStatus.PENDING,
+            "_is_loop_iteration": True,
+        }
+
+        with patch.object(self.service, "_sync_activities_to_db", new_callable=AsyncMock) as mock_sync:
+            mock_sync.side_effect = OperationalError("commit", {}, Exception("connection dropped"))
+
+            with pytest.raises(OperationalError):
+                await self.service._handle_event_post_processing(event, self.metadata, self.mock_handle)
+
+            assert self.metadata.last_processed_event_id == 6
+
+    @pytest.mark.asyncio
+    async def test_monitor_replays_event_after_failed_sync(self) -> None:
+        """The retry after a transient sync failure must replay the same event."""
+        metadata = create_test_metadata(
+            execution_id=self.execution_id,
+            last_processed_event_id=6,
+            pending_activity_updates={
+                1: {
+                    "activity_id": "test-activity",
+                    "status": ActivityStatus.RUNNING,
+                }
+            },
+        )
+        event = self._create_mock_event(EventType.EVENT_TYPE_ACTIVITY_TASK_COMPLETED, event_id=9)
+
+        with patch.object(self.service, "_sync_activities_to_db", new_callable=AsyncMock) as mock_sync:
+            mock_sync.side_effect = OperationalError("commit", {}, Exception("pool timeout"))
+
+            with pytest.raises(OperationalError):
+                await self.service._process_history_event(event, metadata, self.mock_handle, Mock(), [])
+
+            assert metadata.last_processed_event_id == 6
+            assert metadata.pending_activity_updates[1]["status"] is ActivityStatus.COMPLETED
+
+            # The monitor retries with the same event; the cursor guard must
+            # accept it and the completed status must reach the database sync.
+            mock_sync.side_effect = None
+            assert await self.service._process_history_event(event, metadata, self.mock_handle, Mock(), []) is True
+            assert mock_sync.call_count == 2
+            assert metadata.last_processed_event_id == 9
 
 
 class TestControlNodeSyncTrigger:
