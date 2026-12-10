@@ -1297,6 +1297,17 @@ class TemporalSettings(BaseSettings):
         gt=0,
     )
 
+    worker_graceful_shutdown_timeout_seconds: float = Field(
+        default=30.0,
+        ge=1,
+        description=(
+            "Seconds a Temporal worker waits on shutdown for in-flight activities to finish "
+            "before cancelling them. Activities that do not retry fail permanently when "
+            "cancelled mid-flight, so keep this window at least as long as the longest "
+            "expected activity. Set via APP_WORKER_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS."
+        ),
+    )
+
 
 @lru_cache(maxsize=4)
 def _read_cert_cn(cert_path: str) -> str:

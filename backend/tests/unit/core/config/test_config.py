@@ -548,6 +548,23 @@ class TestTemporalSettings:
         with pytest.raises(ValidationError):
             Settings(_env_file=None, background_worker_max_concurrent_activities=0)
 
+    def test_worker_graceful_shutdown_timeout_default(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The shutdown drain window defaults to 30 seconds."""
+        monkeypatch.delenv("APP_WORKER_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS", raising=False)
+        settings = Settings(_env_file=None)
+        assert settings.worker_graceful_shutdown_timeout_seconds == 30.0
+
+    def test_worker_graceful_shutdown_timeout_from_env(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The drain window is configurable via environment."""
+        monkeypatch.setenv("APP_WORKER_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS", "45.5")
+        settings = Settings(_env_file=None)
+        assert settings.worker_graceful_shutdown_timeout_seconds == 45.5
+
+    def test_worker_graceful_shutdown_timeout_rejects_below_one(self) -> None:
+        """A near-zero drain window would cancel in-flight activities almost immediately."""
+        with pytest.raises(ValidationError):
+            Settings(_env_file=None, worker_graceful_shutdown_timeout_seconds=0.5)
+
 
 # =============================================================================
 # Execution Plane transport security Tests
