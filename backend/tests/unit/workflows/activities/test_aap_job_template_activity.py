@@ -380,6 +380,81 @@ class TestAAPJobTemplateExecution:
             assert call_body["extra_vars"]["parameters"]["retries"] == 3
 
 
+class TestAAPJobTemplateSlicedLaunch:
+    """Test launch responses that create a workflow job (sliced job templates).
+
+    A job template with job_slice_count > 1 is executed as a workflow job on
+    the controller, so the returned id must be polled under workflow_jobs/ and
+    linked with a workflow job URL.
+    """
+
+    @pytest.mark.asyncio
+    async def test_sliced_launch_polls_workflow_jobs_endpoint(self, mock_activity_context: object) -> None:
+        """A workflow_job-type launch response is polled under workflow_jobs/."""
+        launch_response = create_http_response(
+            201, {"id": 888, "type": "workflow_job", "url": "/api/controller/v2/workflow_jobs/888/"}
+        )
+        status_response = create_job_status_response(job_id=888)
+
+        with (
+            patch("httpx.AsyncClient.post", new_callable=AsyncMock, return_value=launch_response),
+            patch("httpx.AsyncClient.get", new_callable=AsyncMock, return_value=status_response) as mock_get,
+        ):
+            activity_config = build_activity_config(job_template_id=42, job_slicing=3)
+
+            result = await execute_aap_job_template_activity(activity_config, None)
+
+            assert result["output"]["job_id"] == 888
+            assert result["output"]["job_status"] == "successful"
+            assert "execution/jobs/workflow/888/output" in result["output"]["job_url"]
+            poll_url = mock_get.call_args.args[0]
+            assert "/workflow_jobs/888/" in poll_url
+
+    @pytest.mark.asyncio
+    async def test_sliced_launch_with_workflow_job_key_polls_workflow_jobs_endpoint(
+        self, mock_activity_context: object
+    ) -> None:
+        """A launch response containing a workflow_job key is polled under workflow_jobs/."""
+        launch_response = create_http_response(
+            201, {"id": 777, "workflow_job": 777, "url": "/api/controller/v2/workflow_jobs/777/"}
+        )
+        status_response = create_job_status_response(job_id=777)
+
+        with (
+            patch("httpx.AsyncClient.post", new_callable=AsyncMock, return_value=launch_response),
+            patch("httpx.AsyncClient.get", new_callable=AsyncMock, return_value=status_response) as mock_get,
+        ):
+            activity_config = build_activity_config(job_template_id=42, job_slicing=2)
+
+            result = await execute_aap_job_template_activity(activity_config, None)
+
+            assert result["output"]["job_id"] == 777
+            assert result["output"]["job_status"] == "successful"
+            assert "execution/jobs/workflow/777/output" in result["output"]["job_url"]
+            poll_url = mock_get.call_args.args[0]
+            assert "/workflow_jobs/777/" in poll_url
+
+    @pytest.mark.asyncio
+    async def test_unsliced_launch_with_type_job_polls_jobs_endpoint(self, mock_activity_context: object) -> None:
+        """A regular job-type launch response still polls under jobs/ with a playbook URL."""
+        launch_response = create_http_response(201, {"id": 123, "type": "job", "url": "/api/controller/v2/jobs/123/"})
+        status_response = create_job_status_response(job_id=123)
+
+        with (
+            patch("httpx.AsyncClient.post", new_callable=AsyncMock, return_value=launch_response),
+            patch("httpx.AsyncClient.get", new_callable=AsyncMock, return_value=status_response) as mock_get,
+        ):
+            activity_config = build_activity_config(job_template_id=42)
+
+            result = await execute_aap_job_template_activity(activity_config, None)
+
+            assert result["output"]["job_id"] == 123
+            assert result["output"]["job_status"] == "successful"
+            assert "execution/jobs/playbook/123/output" in result["output"]["job_url"]
+            poll_url = mock_get.call_args.args[0]
+            assert "/jobs/123/" in poll_url
+
+
 class TestAAPJobTemplateHeartbeat:
     """Test heartbeat functionality for long-running jobs."""
 

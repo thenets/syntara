@@ -280,7 +280,7 @@ async def _launch_aap_job(
     auth_headers: dict[str, str],
     basic_auth: httpx.BasicAuth | None,
     base_url: str,
-) -> tuple[int, int]:
+) -> tuple[int, int, bool]:
     """Launch AAP job template.
 
     Args:
@@ -291,7 +291,10 @@ async def _launch_aap_job(
         base_url: Base URL for AAP controller
 
     Returns:
-        Tuple of (job_id, resolved_job_template_id).
+        Tuple of (job_id, resolved_job_template_id, is_workflow_job).
+        is_workflow_job is True when the controller ran the template as a
+        workflow job (e.g. job_slice_count > 1), meaning the id must be
+        polled under workflow_jobs/ instead of jobs/.
 
     Raises:
         AAPJobExecutionError: If launch fails
@@ -331,8 +334,10 @@ async def _launch_aap_job(
         response.raise_for_status()
         launch_data: dict[str, Any] = response.json()
         job_id = int(launch_data["id"])
+        # Sliced templates run as a workflow job: poll it under workflow_jobs/.
+        is_workflow_job = launch_data.get("type") == "workflow_job" or bool(launch_data.get("workflow_job"))
         _log_launch_success(config, job_template_id, job_id)
-        return job_id, job_template_id
+        return job_id, job_template_id, is_workflow_job
     except httpx.HTTPStatusError as e:
         _handle_http_status_error(e, config, job_template_id, body)
     except httpx.ConnectError as e:
@@ -394,8 +399,10 @@ async def execute_aap_job_template_activity(  # noqa: PLR0915
     try:
         timeout = httpx.Timeout(30.0, connect=10.0)
         async with httpx.AsyncClient(verify=verify, timeout=timeout) as client:
-            job_id, jt_id = await _launch_aap_job(client, config, auth_headers, basic_auth, base_url)
-            job_url = build_aap_job_url(base_url, job_id, "playbook")
+            job_id, jt_id, is_workflow_job = await _launch_aap_job(client, config, auth_headers, basic_auth, base_url)
+            job_type = "workflow_jobs" if is_workflow_job else "jobs"
+            url_type = "workflow" if is_workflow_job else "playbook"
+            job_url = build_aap_job_url(base_url, job_id, url_type)
             partial_output: dict[str, Any] = {"job_id": job_id, "job_url": job_url}
 
             activity.heartbeat({HEARTBEAT_STOP_MONITOR: True, HEARTBEAT_PARTIAL_OUTPUT_KEY: partial_output})
@@ -420,7 +427,7 @@ async def execute_aap_job_template_activity(  # noqa: PLR0915
                 base_url,
                 aap_timeout,
                 start_time,
-                job_type="jobs",
+                job_type=job_type,
                 terminal_statuses=AAP_JOB_TERMINAL_STATUSES,
                 error_class=AAPJobExecutionError,
                 partial_output=partial_output,
