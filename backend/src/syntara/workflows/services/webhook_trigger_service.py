@@ -238,15 +238,31 @@ class WebhookTriggerService(BaseService):
                 trigger.input_schema = validated.input_schema
                 trigger.is_enabled = is_enabled
             else:
-                trigger = WebhookTrigger(
-                    id=uuid4(),
-                    trigger_type=trigger_type,
-                    webhook_path=validated.webhook_path,
-                    workflow_id=workflow_id,
-                    trigger_node_id=node_id,
-                    input_schema=validated.input_schema,
-                    is_enabled=is_enabled,
+                # A renamed node may keep the same webhook_path; the stale row
+                # under the old node id is deleted in this same flush, and
+                # deletes land after inserts, so reusing that row in place
+                # avoids tripping the (trigger_type, webhook_path) unique
+                # index against the workflow's own row.
+                stale = next(
+                    (row for row in existing_triggers.values() if row.webhook_path == validated.webhook_path),
+                    None,
                 )
+                if stale is not None:
+                    trigger = existing_triggers.pop(stale.trigger_node_id)
+                    trigger.trigger_node_id = node_id
+                    trigger.webhook_path = validated.webhook_path
+                    trigger.input_schema = validated.input_schema
+                    trigger.is_enabled = is_enabled
+                else:
+                    trigger = WebhookTrigger(
+                        id=uuid4(),
+                        trigger_type=trigger_type,
+                        webhook_path=validated.webhook_path,
+                        workflow_id=workflow_id,
+                        trigger_node_id=node_id,
+                        input_schema=validated.input_schema,
+                        is_enabled=is_enabled,
+                    )
 
             self.session.add(trigger)
             results.append(WebhookTriggerRead.model_validate(trigger))

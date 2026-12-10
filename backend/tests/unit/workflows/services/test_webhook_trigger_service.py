@@ -974,6 +974,187 @@ class TestSyncWebhookTriggers:
 
 
 # ============================================================================
+# sync_webhook_triggers — trigger node id rename with unchanged path
+# ============================================================================
+
+
+def _make_unique_index_session(
+    existing: list[WebhookTrigger],
+    extra_db_rows: list[WebhookTrigger] | None = None,
+) -> AsyncMock:
+    """Build a mock session whose flush() enforces the unique path index.
+
+    Simulates the ``(trigger_type, webhook_path)`` unique index without a
+    database. SQLAlchemy flushes pending INSERTs before DELETEs, so a new
+    row whose path is still held by a row deleted in the same flush
+    violates the index — exactly what happens when a trigger node id is
+    renamed without changing its webhook_path.
+
+    Args:
+        existing: Rows returned to the service for the synced workflow.
+        extra_db_rows: Rows that exist in the simulated database but belong
+            to other workflows (never returned to the service).
+
+    """
+    db_rows: dict[UUID, WebhookTrigger] = {t.id: t for t in [*(extra_db_rows or []), *existing]}
+    added: list[WebhookTrigger] = []
+    deleted_ids: set[UUID] = set()
+
+    session = AsyncMock(spec=AsyncSession)
+    existing_result = Mock()
+    existing_result.all.return_value = existing
+    session.exec = AsyncMock(return_value=existing_result)
+    session.add = Mock(side_effect=added.append)
+    session.delete = AsyncMock(side_effect=lambda trigger: deleted_ids.add(trigger.id))
+    session.rollback = AsyncMock()
+
+    async def fake_flush() -> None:
+        # DELETEs are pending but not applied yet when the INSERTs land
+        live_keys = {(row.trigger_type, row.webhook_path) for row in db_rows.values()}
+        for row in added:
+            if not isinstance(row, WebhookTrigger) or row.id in db_rows:
+                # UPDATE of an existing row never conflicts with its own key
+                continue
+            key = (row.trigger_type, row.webhook_path)
+            if key in live_keys:
+                detail = (
+                    "duplicate key value violates unique constraint "
+                    '"ix_webhook_triggers_type_path_unique"\n'
+                    "DETAIL:  Key (trigger_type, webhook_path)="
+                    f"({row.trigger_type}, {row.webhook_path}) already exists."
+                )
+                stmt = "INSERT"
+                raise IntegrityError(stmt, {}, Exception(detail))
+            live_keys.add(key)
+        # INSERTs applied — DELETEs land last within the flush
+        for row_id in deleted_ids:
+            db_rows.pop(row_id, None)
+        deleted_ids.clear()
+
+    session.flush = AsyncMock(side_effect=fake_flush)
+    return session
+
+
+class TestSyncWebhookTriggersNodeRename:
+    """Rename of a trigger node id must not conflict with the workflow's own row."""
+
+    @pytest.fixture(autouse=True)
+    def _skip_sa_binding_sync(self) -> Generator[None]:
+        """Patch SA binding sync — these tests focus on trigger create/update/delete."""
+        with patch.object(
+            WebhookTriggerService,
+            "_sync_trigger_sa_bindings",
+            new_callable=AsyncMock,
+        ):
+            yield
+
+    @pytest.mark.asyncio
+    async def test_rename_with_same_path_updates_row_in_place(self) -> None:
+        """Renaming the node id while keeping the path must not raise a path conflict.
+
+        The insert of the renamed node would land before the delete of the
+        stale row, tripping the unique index against the workflow's own row.
+        """
+        existing = _make_trigger(trigger_node_id="hook_a", webhook_path="my-hook")
+        session = _make_unique_index_session([existing])
+        service = _make_service(session=session)
+
+        definition = _make_workflow_definition(
+            triggers=[
+                {
+                    "id": "hook_b",
+                    "type": "webhook_trigger",
+                    "parameters": {"webhook_path": "my-hook", "authorized_service_account_ids": [str(uuid4())]},
+                }
+            ]
+        )
+
+        results = await service.sync_webhook_triggers(existing.workflow_id, definition)
+
+        assert len(results) == 1
+        assert results[0].trigger_node_id == "hook_b"
+        assert results[0].webhook_path == "my-hook"
+        assert results[0].id == existing.id
+        session.delete.assert_not_called()
+        session.add.assert_called_once_with(existing)
+        session.rollback.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_rename_with_same_path_unpublished(self) -> None:
+        """Unpublished workflow sync after a node rename must reuse and disable the row."""
+        existing = _make_trigger(trigger_node_id="hook_a", webhook_path="my-hook")
+        session = _make_unique_index_session([existing])
+        service = _make_service(session=session)
+
+        definition = _make_workflow_definition(
+            triggers=[
+                {
+                    "id": "hook_b",
+                    "type": "webhook_trigger",
+                    "parameters": {"webhook_path": "my-hook", "authorized_service_account_ids": [str(uuid4())]},
+                }
+            ]
+        )
+
+        results = await service.sync_webhook_triggers(existing.workflow_id, definition, is_enabled=False)
+
+        assert len(results) == 1
+        assert results[0].trigger_node_id == "hook_b"
+        assert results[0].is_enabled is False
+        session.delete.assert_not_called()
+        session.rollback.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_rename_with_same_path_published_keeps_row_enabled(self) -> None:
+        """Published workflow sync (is_enabled=True) after a node rename reuses the row."""
+        existing = _make_trigger(trigger_node_id="hook_a", webhook_path="my-hook")
+        existing.is_enabled = False
+        session = _make_unique_index_session([existing])
+        service = _make_service(session=session)
+
+        definition = _make_workflow_definition(
+            triggers=[
+                {
+                    "id": "hook_b",
+                    "type": "webhook_trigger",
+                    "parameters": {"webhook_path": "my-hook", "authorized_service_account_ids": [str(uuid4())]},
+                }
+            ]
+        )
+
+        results = await service.sync_webhook_triggers(existing.workflow_id, definition, is_enabled=True)
+
+        assert len(results) == 1
+        assert results[0].trigger_node_id == "hook_b"
+        assert results[0].is_enabled is True
+        session.delete.assert_not_called()
+        session.rollback.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_cross_workflow_path_conflict_still_raises(self) -> None:
+        """A path owned by another workflow's trigger must still raise a conflict."""
+        other_workflow_row = _make_trigger(trigger_node_id="other-node", webhook_path="taken-path")
+        session = _make_unique_index_session([], extra_db_rows=[other_workflow_row])
+        service = _make_service(session=session)
+
+        definition = _make_workflow_definition(
+            triggers=[
+                {
+                    "id": "hook_a",
+                    "type": "webhook_trigger",
+                    "parameters": {"webhook_path": "taken-path", "authorized_service_account_ids": [str(uuid4())]},
+                }
+            ]
+        )
+
+        with pytest.raises(WebhookTriggerPathConflictError) as exc_info:
+            await service.sync_webhook_triggers(uuid4(), definition)
+
+        assert exc_info.value.webhook_path == "taken-path"
+        session.rollback.assert_awaited_once()
+
+
+# ============================================================================
 # delete_triggers_for_workflow
 # ============================================================================
 
