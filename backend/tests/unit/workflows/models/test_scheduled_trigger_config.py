@@ -388,12 +388,21 @@ class TestIntervalValidation:
                 interval="not-an-interval",
             )
 
+    async def test_accepts_run_once_interval(self) -> None:
+        """Run-once interval (R1/<start>/PT0S, the "does not repeat" default) should be accepted."""
+        interval = "R1/2024-01-01T10:00:00Z/PT0S"
+        config = ScheduledTriggerConfig(
+            schedule_type=ScheduleType.INTERVAL,
+            interval=interval,
+        )
+        assert config.interval == interval
+
     async def test_rejects_finite_repetition_count(self) -> None:
-        """Finite repetition counts (e.g. R1/...) should be rejected."""
+        """Finite repetition counts other than run-once (e.g. R2/...) should be rejected."""
         with pytest.raises((ValidationError, ValueError), match="not supported"):
             ScheduledTriggerConfig(
                 schedule_type=ScheduleType.INTERVAL,
-                interval="R1/2024-01-01T10:00:00Z/P1D",
+                interval="R2/2024-01-01T10:00:00Z/P1D",
             )
 
     async def test_rejects_start_datetime_without_timezone(self) -> None:
