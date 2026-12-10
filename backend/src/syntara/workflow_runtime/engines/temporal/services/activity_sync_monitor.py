@@ -124,9 +124,19 @@ class ActivitySyncMonitorMixin:
             EventType.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT,
             EventType.EVENT_TYPE_ACTIVITY_TASK_CANCELED,
         }:
-            # Update metadata with the event ID before syncing
+            # Update metadata with the event ID before syncing so the
+            # transaction persists the new cursor. The synchronizer
+            # snapshots the cursor on entry, which would already be past
+            # this event on rollback, so restore the pre-event position
+            # when the sync fails: the monitor retry must replay this
+            # event instead of skipping it via the cursor guard.
+            previous_event_id = metadata.last_processed_event_id
             metadata.last_processed_event_id = event.event_id
-            await self._sync_activities_to_db(metadata, handle)
+            try:
+                await self._sync_activities_to_db(metadata, handle)
+            except Exception:
+                metadata.last_processed_event_id = previous_event_id
+                raise
             return event.event_id
 
         # Sync SCHEDULED events for loop iterations so per-iteration
@@ -134,8 +144,13 @@ class ActivitySyncMonitorMixin:
         if event.event_type == EventType.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED:
             update = metadata.pending_activity_updates.get(event.event_id)
             if update and update.get("_is_loop_iteration"):
+                previous_event_id = metadata.last_processed_event_id
                 metadata.last_processed_event_id = event.event_id
-                await self._sync_activities_to_db(metadata, handle)
+                try:
+                    await self._sync_activities_to_db(metadata, handle)
+                except Exception:
+                    metadata.last_processed_event_id = previous_event_id
+                    raise
                 return event.event_id
 
         return None
