@@ -325,6 +325,34 @@ class StreamClient(BaseRedisClient):
 
         return last_id, events, False
 
+    async def _handle_idle(
+        self,
+        stream_id: str,
+        current_id: str,
+        on_idle: Callable[[], Awaitable[bool | None]] | None,
+    ) -> bool:
+        """Run the idle callback, if any.
+
+        Args:
+            stream_id: The stream identifier (for logging)
+            current_id: Last processed event ID (for logging)
+            on_idle: Optional async callback invoked when XREAD returns no events
+
+        Returns:
+            True when the callback requested the stream to stop, False otherwise
+
+        """
+        if on_idle is None:
+            return False
+        stop_requested = await on_idle()
+        if stop_requested:
+            logger.debug(
+                "Stopping event stream (on_idle requested stop)",
+                stream_id=stream_id,
+                last_id=current_id,
+            )
+        return bool(stop_requested)
+
     async def _read_event_stream(
         self,
         stream_id: str,
@@ -332,7 +360,7 @@ class StreamClient(BaseRedisClient):
         should_stop: Callable[[dict[str, Any]], bool] | None,
         block_ms: int,
         count: int,
-        on_idle: Callable[[], Awaitable[None]] | None = None,
+        on_idle: Callable[[], Awaitable[bool | None]] | None = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
         """Read events from stream in a loop.
 
@@ -345,7 +373,8 @@ class StreamClient(BaseRedisClient):
             on_idle: Optional async callback invoked when XREAD returns no
                 events (i.e. the block timeout expired with nothing new).
                 Useful for external checks such as cancellation detection.
-                May raise to abort the stream.
+                May raise to abort the stream, or return True to stop the
+                stream gracefully (the generator simply ends).
 
         Yields:
             Deserialized event data dictionaries
@@ -365,8 +394,9 @@ class StreamClient(BaseRedisClient):
 
                 # If no events returned, run idle callback and continue waiting
                 if not result:
-                    if on_idle is not None:
-                        await on_idle()
+                    stop_requested = await self._handle_idle(stream_id, current_id, on_idle)
+                    if stop_requested:
+                        return
                     await asyncio.sleep(0)
                     continue
 
@@ -404,7 +434,7 @@ class StreamClient(BaseRedisClient):
         should_stop: Callable[[dict[str, Any]], bool] | None = None,
         block_ms: int = 1000,
         count: int = 100,
-        on_idle: Callable[[], Awaitable[None]] | None = None,
+        on_idle: Callable[[], Awaitable[bool | None]] | None = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
         """Read events from a stream as an async generator.
 
@@ -434,7 +464,8 @@ class StreamClient(BaseRedisClient):
             block_ms: Milliseconds to block waiting for new events (default 1000)
             count: Maximum number of events to read per batch (default 100)
             on_idle: Optional async callback invoked each time XREAD returns no
-                events. May raise to abort the stream.
+                events. May raise to abort the stream, or return True to stop
+                the stream gracefully.
 
         Yields:
             Dict[str, Any]: Deserialized event data dictionaries
