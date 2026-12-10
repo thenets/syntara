@@ -391,6 +391,17 @@ class OrchestratorWorkflow(WorkflowRetryMixin, WorkflowConvergeMixin, WorkflowAp
         del pending_tasks[completed_node_id]
         self._active_ep_nodes.discard(completed_node_id)
 
+        # A converge whose gate fired earlier in this same wait batch can have
+        # detached this node's branch while its completion was already in the
+        # done set. Publishing the result would record the abandoned branch's
+        # step as completed and schedule its successors, resurrecting the
+        # branch. Discard the result the same way later detached completions
+        # are discarded; the activity keeps its own Temporal record and the
+        # sync path terminal-statuses detached nodes.
+        if completed_node_id in self._detached_nodes:
+            workflow.logger.info(f"Node {completed_node_id} completed after its branch was detached, discarding result")
+            return
+
         try:
             output = await task
         except Exception as node_error:  # noqa: BLE001
@@ -1130,6 +1141,7 @@ class OrchestratorWorkflow(WorkflowRetryMixin, WorkflowConvergeMixin, WorkflowAp
 
         if (
             node_id in self.skipped_nodes
+            or node_id in self._detached_nodes
             or node_id in pending_tasks
             or (
                 self.resolver.has_namespace(node_id)

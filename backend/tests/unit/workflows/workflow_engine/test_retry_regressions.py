@@ -119,6 +119,9 @@ def _wf(retry_context: dict[str, Any] | None = None) -> OrchestratorWorkflow:
     wf._loop_bodies = {}
     wf._active_loop_iteration = {}
     wf._active_ep_nodes = set()
+    # The completion path reads it to drop results from branches a fired
+    # converge abandoned; a workflow built by hand needs it too.
+    wf._detached_nodes = set()
     return wf
 
 

@@ -1308,6 +1308,101 @@ class TestConvergeAnyStrategy:
 
 
 # ---------------------------------------------------------------------------
+# Tests: Same-batch completion race against an ANY converge
+# ---------------------------------------------------------------------------
+
+
+class TestConvergeSameBatchCompletionRace:
+    """Two predecessor completions landing in the same wait done set.
+
+    The engine processes the done set one task at a time. The first
+    completion can satisfy an ANY converge gate, whose skip/detach pass
+    abandons the other in-flight branch. The second task's completion is
+    already in the batch, so it must not publish output or schedule
+    successors on the abandoned branch.
+    """
+
+    @staticmethod
+    def _build_racing_branch_graph() -> WorkflowGraph:
+        """Build a two-branch fan-in where the losing branch has a downstream step.
+
+        Graph: trigger -> node_a -> converge (ANY, n_required=1)
+               trigger -> node_b -> converge
+               node_b  -> node_d  (downstream step on the losing branch)
+        """
+        backend = InMemoryGraphBackend()
+        backend.add_node("trigger", {"id": "trigger", "type": "manual_trigger", "parameters": {}})
+        backend.add_node("node_a", {"id": "node_a", "type": "script_python", "parameters": {}})
+        backend.add_node("node_b", {"id": "node_b", "type": "script_python", "parameters": {}})
+        backend.add_node(
+            "converge_node",
+            {"id": "converge_node", "type": "converge", "parameters": {"strategy": "any", "n_required": 1}},
+        )
+        backend.add_node("node_d", {"id": "node_d", "type": "script_python", "parameters": {}})
+        backend.add_edge("trigger", "node_a", None)
+        backend.add_edge("trigger", "node_b", None)
+        backend.add_edge("node_a", "converge_node", None)
+        backend.add_edge("node_b", "converge_node", None)
+        backend.add_edge("node_b", "node_d", None)
+        return WorkflowGraph(backend)
+
+    @pytest.mark.asyncio
+    async def test_same_batch_loser_completion_discarded_and_downstream_skipped(self) -> None:
+        """A completion that trails the gate decision must not resurrect its branch."""
+        wf = _make_workflow()
+        graph = self._build_racing_branch_graph()
+        wf._build_converge_branch_nodes_index(graph)
+        wf.resolver.set_namespace("trigger", {"status": "completed"})
+
+        async def _finish(result: dict[str, Any]) -> dict[str, Any]:
+            return result
+
+        task_a = asyncio.create_task(_finish({"result": "a"}))
+        task_b = asyncio.create_task(_finish({"result": "b"}))
+        pending: dict[str, asyncio.Task[Any]] = {"node_a": task_a, "node_b": task_b}
+        await asyncio.wait({task_a, task_b})
+
+        with patch.object(wf, "_execute_node", new_callable=AsyncMock):
+            try:
+                # Winner first: its completion satisfies the gate, which detaches
+                # the still-pending losing branch and schedules the converge.
+                await wf._process_completed_task(task_a, pending, graph)
+                assert "node_b" in wf._detached_nodes
+                assert "converge_node" in pending
+
+                # Loser second: its completion was already in the same done set.
+                await wf._process_completed_task(task_b, pending, graph)
+            finally:
+                for task in pending.values():
+                    task.cancel()
+
+        # The losing branch is not resurrected: no published output and no
+        # scheduled downstream step.
+        assert not wf.resolver.has_namespace("node_b")
+        assert "node_d" not in pending
+
+        # The losing branch's downstream step never ran, so the final pass
+        # records it as skipped.
+        wf._mark_remaining_unreachable_nodes(graph)
+        assert "node_d" in wf.skipped_nodes
+
+    def test_detached_node_is_not_rescheduled_by_later_completion(self) -> None:
+        """A detached branch node must not be re-scheduled by another predecessor."""
+        wf = _make_workflow()
+        graph = self._build_racing_branch_graph()
+        wf._build_converge_branch_nodes_index(graph)
+        wf._detached_nodes.add("node_b")
+
+        pending: dict[str, asyncio.Task[Any]] = {}
+        successor = graph.get_node("node_b")
+        is_loop_iterate = False
+        result = wf._should_skip_successor(successor, "trigger", is_loop_iterate, pending, graph)
+
+        assert result is True
+        assert "node_b" not in pending
+
+
+# ---------------------------------------------------------------------------
 # Tests: Converge ANY failure semantics
 # ---------------------------------------------------------------------------
 
