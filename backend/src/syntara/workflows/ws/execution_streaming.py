@@ -16,6 +16,21 @@ from syntara.workflows.services.execution_streaming_service import get_execution
 
 logger = structlog.stdlib.get_logger(__name__)
 
+# RFC 6455 limits a close-frame payload to 125 bytes, of which 2 are the
+# status code, leaving at most 123 bytes for the reason text.
+MAX_CLOSE_REASON_BYTES = 123
+
+
+def _fit_close_reason(reason: str) -> str:
+    """Truncate a close reason to the 123-byte close-frame limit.
+
+    Cuts on a UTF-8 character boundary so the truncated text stays valid.
+    """
+    encoded = reason.encode("utf-8")
+    if len(encoded) <= MAX_CLOSE_REASON_BYTES:
+        return reason
+    return encoded[:MAX_CLOSE_REASON_BYTES].decode("utf-8", errors="ignore")
+
 
 async def on_connect_executions(
     websocket: WebSocket,
@@ -54,9 +69,10 @@ async def on_connect_executions(
         replay = params.replay
     except ValidationError as e:
         logger.warning("Invalid query parameters", validation_error=str(e))
-        # Extract first error message for user-friendly reason
+        # Extract first error message for user-friendly reason, bounded to the
+        # close-frame limit so long validation messages cannot overflow it
         error_msg = e.errors()[0]["msg"] if e.errors() else "Invalid query parameters"
-        await websocket.close(code=UNSUPPORTED_DATA, reason=error_msg)
+        await websocket.close(code=UNSUPPORTED_DATA, reason=_fit_close_reason(error_msg))
         return
 
     # Delegate to streaming service

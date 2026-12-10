@@ -51,6 +51,31 @@ class TestOnConnectExecutions:
         assert call_args.kwargs["code"] == UNSUPPORTED_DATA
         assert "timestamp-sequence" in call_args.kwargs["reason"]
 
+    async def test_invalid_replay_long_value_reason_fits_close_frame(
+        self,
+        mock_websocket: MagicMock,
+    ) -> None:
+        """Close reason must fit the 123-byte WebSocket close-frame limit.
+
+        The validation message embeds the raw replay value, so a long value
+        (e.g. an ISO timestamp) would otherwise overflow the close reason and
+        make the server abort the socket with a protocol error instead of
+        sending the intended close code.
+        """
+        execution_id = uuid4()
+        mock_websocket.url.path = f"/ws/workflows/v1/executions/{execution_id}"
+        long_replay = "2026-12-10T12:34:56.789012+00:00"
+        mock_websocket.query_params = {"replay": long_replay}
+
+        await on_connect_executions(mock_websocket, "test-conn-1")
+
+        mock_websocket.close.assert_called_once()
+        call_args = mock_websocket.close.call_args
+        assert call_args.kwargs["code"] == UNSUPPORTED_DATA
+        reason = call_args.kwargs["reason"]
+        assert len(reason.encode("utf-8")) <= 123
+        assert "timestamp-sequence" in reason
+
     async def test_valid_parameters_calls_streaming_service(
         self,
         mock_websocket: MagicMock,
