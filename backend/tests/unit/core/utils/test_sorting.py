@@ -5,10 +5,12 @@ field name and direction tuples. Tests will fail until sort parsing functions ar
 """
 
 import pytest
+from sqlmodel import select
 
 from syntara.core.exceptions import SafeValueError
 from syntara.core.utils.cursor import CursorData, SortDirection, extract_sort_from_cursor
 from syntara.core.utils.sorting import apply_sorting, parse_sort
+from syntara.workflows.models.workflow import Workflow
 
 
 class TestSortParsing:
@@ -283,3 +285,40 @@ class TestSortParsing:
         assert cursor_data.get("sort_field") == "test_field"
         assert cursor_data.get("sort_direction") == "asc"
         assert cursor_data.get("nonexistent_field", "default") == "default"
+
+
+class TestApplySortingNullOrdering:
+    """apply_sorting must emit explicit NULLS ordering for nullable sort columns."""
+
+    def test_ascending_sort_puts_nulls_last_explicitly(self) -> None:
+        """ASC must render NULLS LAST so null-aware keyset predicates match the ORDER BY."""
+        stmt = apply_sorting(select(Workflow), [("updated_at", SortDirection.ASC)], Workflow)
+
+        sql = str(stmt.compile())
+        assert "workflows.updated_at ASC NULLS LAST" in sql
+
+    def test_descending_sort_puts_nulls_first_explicitly(self) -> None:
+        """DESC must render NULLS FIRST so null-aware keyset predicates match the ORDER BY."""
+        stmt = apply_sorting(select(Workflow), [("updated_at", SortDirection.DESC)], Workflow)
+
+        sql = str(stmt.compile())
+        assert "workflows.updated_at DESC NULLS FIRST" in sql
+
+    def test_boolean_column_descending_sort_nulls_first(self) -> None:
+        """Nullable boolean sorts get the same explicit NULLS ordering."""
+        stmt = apply_sorting(select(Workflow), [("is_enabled", SortDirection.DESC)], Workflow)
+
+        sql = str(stmt.compile())
+        assert "workflows.is_enabled DESC NULLS FIRST" in sql
+
+    def test_id_tiebreaker_keeps_nulls_ordering(self) -> None:
+        """The id tiebreaker used for cursor pagination also carries NULLS ordering."""
+        stmt = apply_sorting(
+            select(Workflow),
+            [("updated_at", SortDirection.DESC), ("id", SortDirection.DESC)],
+            Workflow,
+        )
+
+        sql = str(stmt.compile())
+        assert "workflows.updated_at DESC NULLS FIRST" in sql
+        assert "workflows.id DESC NULLS FIRST" in sql

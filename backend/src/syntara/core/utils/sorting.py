@@ -115,11 +115,14 @@ def apply_sorting(
 
         field_attr = getattr(model, field_name)
 
-        # Apply sorting direction using SQLAlchemy functions
+        # Apply sorting direction using SQLAlchemy functions. NULL ordering is
+        # emitted explicitly so every backend places NULLs the same way:
+        # NULLS LAST with ASC, NULLS FIRST with DESC (the Postgres defaults).
+        # The keyset WHERE clauses in BaseService rely on this placement.
         if direction == SortDirection.ASC:
-            order_by_clauses.append(asc(field_attr))
+            order_by_clauses.append(asc(field_attr).nulls_last())
         else:  # SortDirection.DESC
-            order_by_clauses.append(desc(field_attr))
+            order_by_clauses.append(desc(field_attr).nulls_first())
 
     # Apply all sorting clauses to the query
     return query.order_by(*order_by_clauses)

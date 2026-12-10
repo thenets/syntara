@@ -1,13 +1,17 @@
 """Unit tests for BaseService._apply_access_filters."""
 
+import re
 from datetime import UTC, datetime
-from unittest.mock import patch
+from types import SimpleNamespace
+from typing import ClassVar
+from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import pytest
 from sqlalchemy import String, TypeDecorator, column
 from sqlmodel import select
 
+from syntara.agent_orchestrator.models.invocation import Invocation
 from syntara.authz.engine import AllowedProjectsResult
 from syntara.core.exceptions import SafeValueError
 from syntara.core.models import User
@@ -19,6 +23,7 @@ from syntara.core.utils.cursor import (
     encode_cursor,
     serialize_sort_value,
 )
+from syntara.workflows.models.execution import Execution
 from syntara.workflows.models.workflow import Workflow
 
 
@@ -348,3 +353,197 @@ class TestValidateQueryParams:
         service = self._make_service()
         with pytest.raises(SafeValueError, match=r"Invalid value for field 'is_enabled'"):
             service._validate_query_params({"is_enabled": "not-a-bool", "bogus": "1"}, Workflow)
+
+
+class TestNullSortValueKeyset:
+    """Keyset predicates must handle a NULL cursor sort value.
+
+    Nullable sort columns (a finished-at / started-at timestamp that is
+    NULL while the run is unfinished) put NULL rows inside the sorted
+    list.  Cursor pagination must still reach every row exactly once:
+    the WHERE clause has to match the rows that ORDER BY places beyond
+    the boundary — with NULLs ordered explicitly (NULLS LAST for ASC,
+    NULLS FIRST for DESC).
+    """
+
+    # (model, sort field, sort column SQL reference, id column SQL reference)
+    NULLABLE_SORT_CASES: ClassVar[list[tuple[type, str, str, str]]] = [
+        (Execution, "completed_at", "executions.completed_at", "executions.id"),
+        (Invocation, "started_at", "invocations.started_at", "invocations.id"),
+    ]
+
+    @staticmethod
+    def _boundary_cursor(
+        sort_field: str,
+        sort_direction: SortDirection,
+        nav: PaginationDirection,
+        sort_value: datetime | None,
+    ) -> str:
+        return encode_cursor(
+            create_cursor_data(
+                resource_id=uuid4(),
+                created_at=datetime(2025, 1, 15, 10, 30, 0, tzinfo=UTC),
+                direction=nav,
+                sort_field=sort_field,
+                sort_direction=sort_direction,
+                sort_value=serialize_sort_value(sort_value),
+            )
+        )
+
+    @staticmethod
+    def _compiled_keyset_sql(
+        service: BaseService,
+        model: type,
+        cursor: str,
+        sort_field: str,
+        sort_direction: SortDirection,
+    ) -> tuple[str, bool]:
+        query, needs_reverse = service._apply_cursor_pagination(
+            select(model), cursor, sort_field, sort_direction, model
+        )
+        return str(query.compile()), needs_reverse
+
+    @pytest.mark.parametrize(("model", "sort_field", "col_ref", "id_ref"), NULLABLE_SORT_CASES)
+    def test_null_boundary_next_desc_includes_rest_of_null_block_and_all_values(
+        self, model: type, sort_field: str, col_ref: str, id_ref: str
+    ) -> None:
+        """Newest-first (DESC): page after a NULL boundary holds the rest of the NULL block plus every non-NULL row."""
+        service = object.__new__(BaseService)
+        cursor = self._boundary_cursor(sort_field, SortDirection.DESC, PaginationDirection.NEXT, None)
+
+        sql, needs_reverse = self._compiled_keyset_sql(service, model, cursor, sort_field, SortDirection.DESC)
+
+        assert needs_reverse is False
+        assert f"{col_ref} IS NOT NULL" in sql
+        assert re.search(rf"{re.escape(col_ref)} IS NULL AND {re.escape(id_ref)} <", sql)
+
+    @pytest.mark.parametrize(("model", "sort_field", "col_ref", "id_ref"), NULLABLE_SORT_CASES)
+    def test_null_boundary_prev_desc_stays_in_null_block(
+        self, model: type, sort_field: str, col_ref: str, id_ref: str
+    ) -> None:
+        """Newest-first backwards: rows before a NULL boundary are NULL rows with a larger id only."""
+        service = object.__new__(BaseService)
+        cursor = self._boundary_cursor(sort_field, SortDirection.DESC, PaginationDirection.PREV, None)
+
+        sql, needs_reverse = self._compiled_keyset_sql(service, model, cursor, sort_field, SortDirection.DESC)
+
+        assert needs_reverse is True
+        assert f"{col_ref} IS NULL" in sql
+        assert "IS NOT NULL" not in sql
+        assert re.search(rf"{re.escape(col_ref)} IS NULL AND {re.escape(id_ref)} >", sql)
+
+    @pytest.mark.parametrize(("model", "sort_field", "col_ref", "id_ref"), NULLABLE_SORT_CASES)
+    def test_null_boundary_next_asc_stays_in_null_block(
+        self, model: type, sort_field: str, col_ref: str, id_ref: str
+    ) -> None:
+        """Oldest-first (ASC): page after a NULL boundary holds only NULL rows with a larger id."""
+        service = object.__new__(BaseService)
+        cursor = self._boundary_cursor(sort_field, SortDirection.ASC, PaginationDirection.NEXT, None)
+
+        sql, needs_reverse = self._compiled_keyset_sql(service, model, cursor, sort_field, SortDirection.ASC)
+
+        assert needs_reverse is False
+        assert f"{col_ref} IS NULL" in sql
+        assert "IS NOT NULL" not in sql
+        assert re.search(rf"{re.escape(col_ref)} IS NULL AND {re.escape(id_ref)} >", sql)
+
+    @pytest.mark.parametrize(("model", "sort_field", "col_ref", "id_ref"), NULLABLE_SORT_CASES)
+    def test_null_boundary_prev_asc_includes_rest_of_null_block_and_all_values(
+        self, model: type, sort_field: str, col_ref: str, id_ref: str
+    ) -> None:
+        """Oldest-first backwards: rows before a NULL boundary include every non-NULL row."""
+        service = object.__new__(BaseService)
+        cursor = self._boundary_cursor(sort_field, SortDirection.ASC, PaginationDirection.PREV, None)
+
+        sql, needs_reverse = self._compiled_keyset_sql(service, model, cursor, sort_field, SortDirection.ASC)
+
+        assert needs_reverse is True
+        assert f"{col_ref} IS NOT NULL" in sql
+        assert re.search(rf"{re.escape(col_ref)} IS NULL AND {re.escape(id_ref)} <", sql)
+
+    @pytest.mark.parametrize(("model", "sort_field", "col_ref", "id_ref"), NULLABLE_SORT_CASES)
+    def test_value_boundary_next_asc_includes_null_rows(
+        self, model: type, sort_field: str, col_ref: str, id_ref: str
+    ) -> None:
+        """Oldest-first: the page after a value boundary must include the NULL rows that sort last."""
+        service = object.__new__(BaseService)
+        boundary = datetime(2025, 1, 15, 10, 30, 0, tzinfo=UTC)
+        cursor = self._boundary_cursor(sort_field, SortDirection.ASC, PaginationDirection.NEXT, boundary)
+
+        sql, needs_reverse = self._compiled_keyset_sql(service, model, cursor, sort_field, SortDirection.ASC)
+
+        assert needs_reverse is False
+        assert f"{col_ref} IS NULL" in sql
+        assert re.search(rf"{re.escape(col_ref)} > ", sql)
+
+    @pytest.mark.parametrize(("model", "sort_field", "col_ref", "id_ref"), NULLABLE_SORT_CASES)
+    def test_value_boundary_next_desc_excludes_null_rows(
+        self, model: type, sort_field: str, col_ref: str, id_ref: str
+    ) -> None:
+        """Newest-first: the page after a value boundary must not re-include the NULL rows that sort first."""
+        service = object.__new__(BaseService)
+        boundary = datetime(2025, 1, 15, 10, 30, 0, tzinfo=UTC)
+        cursor = self._boundary_cursor(sort_field, SortDirection.DESC, PaginationDirection.NEXT, boundary)
+
+        sql, needs_reverse = self._compiled_keyset_sql(service, model, cursor, sort_field, SortDirection.DESC)
+
+        assert needs_reverse is False
+        assert "IS NULL" not in sql
+        assert "IS NOT NULL" not in sql
+        assert re.search(rf"{re.escape(col_ref)} < ", sql)
+
+    @pytest.mark.parametrize(("model", "sort_field", "col_ref", "id_ref"), NULLABLE_SORT_CASES)
+    async def test_has_items_before_null_boundary_desc(
+        self, model: type, sort_field: str, col_ref: str, id_ref: str
+    ) -> None:
+        """Newest-first backward check must keyset on the NULL block when the first item is unfinished."""
+        service = object.__new__(BaseService)
+        exec_result = MagicMock()
+        exec_result.one_or_none.return_value = None
+        session = MagicMock()
+        session.exec = AsyncMock(return_value=exec_result)
+        service.session = session  # type: ignore[assignment]
+        first_item = SimpleNamespace(id=uuid4(), created_at=datetime(2025, 1, 15, 10, 30, 0, tzinfo=UTC))
+        setattr(first_item, sort_field, None)
+
+        has_items_before = await service._check_has_items_before(
+            first_item=first_item,  # type: ignore[arg-type]
+            query_params={},
+            filters=[],
+            sort=f"-{sort_field}",
+            model=model,  # type: ignore[arg-type]
+        )
+
+        assert has_items_before is False
+        check_query = session.exec.call_args[0][0]
+        sql = str(check_query.compile())
+        assert f"{col_ref} IS NULL" in sql
+        assert "IS NOT NULL" not in sql
+
+    @pytest.mark.parametrize(("model", "sort_field", "col_ref", "id_ref"), NULLABLE_SORT_CASES)
+    async def test_has_items_before_null_boundary_asc(
+        self, model: type, sort_field: str, col_ref: str, id_ref: str
+    ) -> None:
+        """Oldest-first backward check must include every finished row before an unfinished first item."""
+        service = object.__new__(BaseService)
+        exec_result = MagicMock()
+        exec_result.one_or_none.return_value = None
+        session = MagicMock()
+        session.exec = AsyncMock(return_value=exec_result)
+        service.session = session  # type: ignore[assignment]
+        first_item = SimpleNamespace(id=uuid4(), created_at=datetime(2025, 1, 15, 10, 30, 0, tzinfo=UTC))
+        setattr(first_item, sort_field, None)
+
+        has_items_before = await service._check_has_items_before(
+            first_item=first_item,  # type: ignore[arg-type]
+            query_params={},
+            filters=[],
+            sort=sort_field,
+            model=model,  # type: ignore[arg-type]
+        )
+
+        assert has_items_before is False
+        check_query = session.exec.call_args[0][0]
+        sql = str(check_query.compile())
+        assert f"{col_ref} IS NOT NULL" in sql
+        assert re.search(rf"{re.escape(col_ref)} IS NULL AND {re.escape(id_ref)} <", sql)

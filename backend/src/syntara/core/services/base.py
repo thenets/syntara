@@ -399,6 +399,47 @@ class BaseService:
         return col, val
 
     @staticmethod
+    def _keyset_gt(
+        col_a: Any,  # noqa: ANN401
+        val_a: Any,  # noqa: ANN401
+        col_b: Any,  # noqa: ANN401
+        val_b: Any,  # noqa: ANN401
+    ) -> Any:  # noqa: ANN401
+        """Keyset predicate matching rows sorting strictly above ``(val_a, val_b)``.
+
+        NULL ordering convention (must match ``apply_sorting``): NULLs in
+        ``col_a`` sort as the largest values — NULLS LAST with ASC, NULLS
+        FIRST with DESC. SQL ordered comparisons never match NULL, so the
+        NULL / non-NULL blocks are compared with explicit IS NULL /
+        IS NOT NULL branches; otherwise NULL rows would be unreachable by
+        the cursor filter, and ``val_a=None`` would raise at expression
+        build time. ``col_b`` (the id tiebreaker) is never NULL.
+        """
+        if val_a is None:
+            # The boundary sits in the NULL block, which ranks above every
+            # value: only rows in the same block qualify, tie-broken by col_b.
+            return (col_a.is_(None)) & (col_b > val_b)
+        # Rows in the NULL block rank above val_a, so they always qualify.
+        return (col_a.is_(None)) | (col_a > val_a) | ((col_a == val_a) & (col_b > val_b))
+
+    @staticmethod
+    def _keyset_lt(
+        col_a: Any,  # noqa: ANN401
+        val_a: Any,  # noqa: ANN401
+        col_b: Any,  # noqa: ANN401
+        val_b: Any,  # noqa: ANN401
+    ) -> Any:  # noqa: ANN401
+        """Keyset predicate matching rows sorting strictly below ``(val_a, val_b)``.
+
+        See :meth:`_keyset_gt` for the NULL ordering convention.
+        """
+        if val_a is None:
+            # Every non-NULL row ranks below the NULL block; within the block
+            # col_b decides.
+            return (col_a.is_not(None)) | ((col_a.is_(None)) & (col_b < val_b))
+        return (col_a < val_a) | ((col_a == val_a) & (col_b < val_b))
+
+    @staticmethod
     def _apply_keyset_filter(
         query: Select[tuple[TModel]] | SelectOfScalar[tuple[TModel]],
         col_a: Any,  # noqa: ANN401
@@ -418,15 +459,19 @@ class BaseService:
         col_a, val_a = BaseService._coerce_boolean_keyset(col_a, val_a)
 
         if pagination_direction == PaginationDirection.NEXT:
+            # Rows after the boundary in the displayed order: smaller sort
+            # keys with DESC, larger sort keys with ASC.
             if is_desc:
-                query = query.filter((col_a < val_a) | ((col_a == val_a) & (col_b < val_b)))
+                query = query.filter(BaseService._keyset_lt(col_a, val_a, col_b, val_b))
             else:
-                query = query.filter((col_a > val_a) | ((col_a == val_a) & (col_b > val_b)))
+                query = query.filter(BaseService._keyset_gt(col_a, val_a, col_b, val_b))
         elif is_desc:
-            query = query.filter((col_a > val_a) | ((col_a == val_a) & (col_b > val_b)))
+            # Rows before the boundary in the displayed order, fetched in
+            # reverse and flipped back by the caller.
+            query = query.filter(BaseService._keyset_gt(col_a, val_a, col_b, val_b))
             needs_reverse = True
         else:
-            query = query.filter((col_a < val_a) | ((col_a == val_a) & (col_b < val_b)))
+            query = query.filter(BaseService._keyset_lt(col_a, val_a, col_b, val_b))
             needs_reverse = True
 
         return query, needs_reverse
@@ -497,13 +542,9 @@ class BaseService:
         sort_val: Any = getattr(first_item, sort_field_name, first_item.created_at)
         sort_col, sort_val = BaseService._coerce_boolean_keyset(sort_col, sort_val)
         if original_sort_direction.value == "desc":
-            check_query = check_query.filter(
-                (sort_col > sort_val) | ((sort_col == sort_val) & (model.id > first_item.id))
-            )
+            check_query = check_query.filter(BaseService._keyset_gt(sort_col, sort_val, model.id, first_item.id))
         else:
-            check_query = check_query.filter(
-                (sort_col < sort_val) | ((sort_col == sort_val) & (model.id < first_item.id))
-            )
+            check_query = check_query.filter(BaseService._keyset_lt(sort_col, sort_val, model.id, first_item.id))
 
         check_result = await self.session.exec(check_query.limit(1))  # type: ignore[arg-type]
         return check_result.one_or_none() is not None
