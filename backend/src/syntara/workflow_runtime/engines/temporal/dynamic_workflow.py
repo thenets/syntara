@@ -1283,6 +1283,11 @@ class OrchestratorWorkflow(WorkflowRetryMixin, WorkflowConvergeMixin, WorkflowAp
             True if node is unreachable (all paths blocked by skipped/failed nodes)
 
         """
+        # Nodes that failed with continue_on_failure keep their branch alive:
+        # their successors are scheduled and must stay reachable, mirroring the
+        # exemption in ``_evaluate_predecessor``.
+        blocked_nodes = self.skipped_nodes | (set(self.failed_nodes.keys()) - self._cof_failed_nodes)
+
         visited: set[str] = set()
         stack = [node_id]
 
@@ -1292,14 +1297,16 @@ class OrchestratorWorkflow(WorkflowRetryMixin, WorkflowConvergeMixin, WorkflowAp
                 continue
             visited.add(current)
 
-            if current in self.skipped_nodes or current in self.failed_nodes:
+            if current in self.skipped_nodes or (
+                current in self.failed_nodes and current not in self._cof_failed_nodes
+            ):
                 continue  # This path is blocked, check remaining paths
 
             # A completed predecessor proves reachability only if it can
             # actually reach node_id through non-blocked edges.  We verify
             # this with a forward has_path check (cheap for nearby nodes).
-            if current != node_id and self.resolver.has_namespace(current) and current not in self.failed_nodes:
-                if graph.has_forward_path(current, node_id, self.skipped_nodes | set(self.failed_nodes.keys())):
+            if current != node_id and self.resolver.has_namespace(current) and current not in blocked_nodes:
+                if graph.has_forward_path(current, node_id, blocked_nodes):
                     return False
                 # Completed but no forward path to target — keep searching
                 continue
