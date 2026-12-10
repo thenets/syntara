@@ -829,7 +829,7 @@ class TestStartupReconciliation:
 
     @pytest.mark.asyncio
     async def test_reconciliation_failure_does_not_block_startup(self) -> None:
-        """Worker starts successfully even if reconciliation raises."""
+        """Worker starts successfully even if reconciliation keeps failing."""
         service = TemporalWorkerService(
             temporal_address="test-address", namespace="test-namespace", task_queue="test-queue"
         )
@@ -857,11 +857,57 @@ class TestStartupReconciliation:
                 "syntara.workflow_runtime.engines.temporal.services.temporal_worker.ActivitySyncService",
                 return_value=mock_sync_service,
             ),
+            patch("asyncio.sleep", new_callable=AsyncMock),
             patch("asyncio.create_task"),
         ):
             await service.start()
 
         assert service.worker == mock_worker
+        # Reconciliation is retried a bounded number of times, not attempted once.
+        assert mock_sync_service.reconcile_stale_executions.await_count == 3
+
+    @pytest.mark.asyncio
+    async def test_reconciliation_retried_after_transient_failure(self) -> None:
+        """A transient reconciliation failure is retried and then succeeds.
+
+        If the stale-execution query fails once (e.g. a brief database outage),
+        the worker must retry it instead of silently skipping reconciliation,
+        which would leave executions stuck in a non-terminal status.
+        """
+        service = TemporalWorkerService(
+            temporal_address="test-address", namespace="test-namespace", task_queue="test-queue"
+        )
+
+        mock_client = MagicMock()
+        mock_worker = MagicMock()
+
+        async def mock_run() -> None:
+            await asyncio.sleep(0)
+
+        mock_worker.run = mock_run
+
+        mock_sync_service = AsyncMock()
+        mock_sync_service.reconcile_stale_executions = AsyncMock(side_effect=[RuntimeError("db down"), None])
+
+        with (
+            patch(
+                "syntara.workflow_runtime.engines.temporal.services.temporal_worker.Client.connect",
+                new=AsyncMock(return_value=mock_client),
+            ),
+            patch(
+                "syntara.workflow_runtime.engines.temporal.services.temporal_worker.Worker", return_value=mock_worker
+            ),
+            patch(
+                "syntara.workflow_runtime.engines.temporal.services.temporal_worker.ActivitySyncService",
+                return_value=mock_sync_service,
+            ),
+            patch("asyncio.sleep", new_callable=AsyncMock),
+            patch("asyncio.create_task"),
+        ):
+            await service.start()
+
+        assert service.worker == mock_worker
+        assert mock_sync_service.reconcile_stale_executions.await_count == 2
 
 
 class TestBackgroundWorkerConfiguration:

@@ -5741,12 +5741,17 @@ class TestReconcileStaleExecutions:
         assert exec_good.status == ExecutionStatus.COMPLETED
 
     @pytest.mark.asyncio
-    async def test_db_query_failure_is_caught(self) -> None:
-        """Exception during initial DB query is caught and logged."""
+    async def test_db_query_failure_propagates(self) -> None:
+        """Exception during the initial DB query propagates so the caller can retry.
+
+        Swallowing it here would leave executions stuck in a non-terminal status
+        after the query fails once, with no caller able to notice or retry.
+        """
         service, mock_session, _mock_client = self._make_service()
         mock_session.exec = AsyncMock(side_effect=RuntimeError("db connection lost"))
 
-        await service.reconcile_stale_executions()
+        with pytest.raises(RuntimeError, match="db connection lost"):
+            await service.reconcile_stale_executions()
 
     @pytest.mark.asyncio
     async def test_already_reconciled_execution_skipped(self) -> None:
