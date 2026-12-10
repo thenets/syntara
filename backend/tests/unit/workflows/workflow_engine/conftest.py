@@ -48,6 +48,12 @@ def init_workflow_runtime(wf: OrchestratorWorkflow) -> None:
         wf.node_control_data = {}
     if not hasattr(wf, "_cof_failed_nodes"):
         wf._cof_failed_nodes = set()
+    # Loop-iteration skip scoping, set empty exactly as _initialize_state does
+    # for a real run (baselines per loop, graph-derived body cache per loop).
+    if not hasattr(wf, "_loop_skip_baseline"):
+        wf._loop_skip_baseline = {}
+    if not hasattr(wf, "_loop_body_cache"):
+        wf._loop_body_cache = {}
     wf._retry_replay_candidates = set()
     wf._restored_node_timestamps = {}
     wf._restored_node_statuses = {}

@@ -78,6 +78,7 @@ from syntara.workflow_runtime.engines.temporal.utils.loop_iteration_ids import (
     strip_loop_iteration_suffixes,
 )
 from syntara.workflow_runtime.engines.unified_eval import safe_eval_with_namespace
+from syntara.workflows.utils.loop_body_nodes import collect_loop_bodies
 from syntara.workflows.utils.loop_iteration_names import strip_iteration_suffix
 
 # Trigger types allowed for dynamic dispatch via Temporal activities.
@@ -257,6 +258,13 @@ class OrchestratorWorkflow(WorkflowRetryMixin, WorkflowConvergeMixin, WorkflowAp
         self.loop_state: dict[str, LoopState] = {}
         self.loop_body_map: dict[str, str] = {}
         self.loop_iteration_results: dict[str, dict[str, list[Any]]] = {}
+        # Skipped-node marks present when each loop first starts iterating, so
+        # later iterations can drop marks an earlier iteration added to the
+        # loop body (see _reset_iteration_skips) while keeping pre-loop ones.
+        self._loop_skip_baseline: dict[str, set[str]] = {}
+        # Loop body node IDs derived from the graph. The graph never changes
+        # during a run, so each loop's body is computed at most once.
+        self._loop_body_cache: dict[str, set[str]] = {}
         self._timeout_tasks: dict[str, asyncio.Task[Any]] = {}
         self._timed_out_converge_nodes: set[str] = set()
         self._detached_nodes: set[str] = set()
@@ -1030,6 +1038,7 @@ class OrchestratorWorkflow(WorkflowRetryMixin, WorkflowConvergeMixin, WorkflowAp
 
         if is_loop_iterate:
             self._setup_loop_namespace(completed_node_id)
+            self._reset_iteration_skips(completed_node_id, graph)
 
         for successor in successors:
             # Track loop body membership (side effect, separate from skip check)
@@ -1098,6 +1107,36 @@ class OrchestratorWorkflow(WorkflowRetryMixin, WorkflowConvergeMixin, WorkflowAp
             self.resolver.set_namespace("loop", {})
         self.resolver.get_namespace("loop")[loop_node_id] = loop_data
         workflow.logger.info(f"Set loop namespace loop.{loop_node_id}: {loop_data}")
+
+    def _reset_iteration_skips(self, loop_node_id: str, graph: WorkflowGraph) -> None:
+        """Drop branch-skip marks a previous iteration of this loop added.
+
+        A condition inside the loop body marks its non-taken branch as skipped
+        for one iteration. The next iteration may route the other way, so body
+        nodes must not stay suppressed by an earlier iteration's routing
+        decision. Marks recorded before the loop started (for example an
+        execution scope) apply to every iteration and are kept, as are marks
+        on nodes outside this loop's body.
+        """
+        if loop_node_id not in self._loop_skip_baseline:
+            self._loop_skip_baseline[loop_node_id] = set(self.skipped_nodes)
+            return
+        body = self._loop_body_node_ids(loop_node_id, graph)
+        stale = (self.skipped_nodes - self._loop_skip_baseline[loop_node_id]) & body
+        if stale:
+            self.skipped_nodes.difference_update(stale)
+            workflow.logger.info(f"Cleared per-iteration skip marks inside loop {loop_node_id}: {sorted(stale)}")
+
+    def _loop_body_node_ids(self, loop_node_id: str, graph: WorkflowGraph) -> set[str]:
+        """Return the node IDs on this loop's iterate paths, computed once per loop."""
+        body = self._loop_body_cache.get(loop_node_id)
+        if body is None:
+            body = collect_loop_bodies(
+                {node.id: graph.get_successors(node.id) for node in graph.get_all_nodes()},
+                {loop_node_id: [node.id for node in graph.get_next_activities_by_port(loop_node_id, "iterate")]},
+            )[loop_node_id]
+            self._loop_body_cache[loop_node_id] = body
+        return body
 
     def _track_loop_body(self, successor_id: str, completed_node_id: str, is_loop_iterate: bool) -> None:  # noqa: FBT001
         """Track loop body membership for a successor node."""
