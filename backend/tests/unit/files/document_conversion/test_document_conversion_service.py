@@ -6,7 +6,7 @@ conversion operations with FileMetadata integration and status management.
 
 from collections.abc import Generator
 from unittest.mock import AsyncMock, MagicMock, patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -400,6 +400,63 @@ class TestDocumentConversionServiceOverwriteExisting:
         conversion_state = await conversion_helper.service.convert_file(file_metadata, conversion_helper.status_updater)
 
         assert conversion_state == ConversionState.SUCCESS
+
+
+class TestDocumentConversionServiceConcurrentDelete:
+    """Converted-content cleanup when the file record is removed mid-conversion."""
+
+    @pytest.mark.asyncio
+    async def test_discards_converted_content_when_record_removed_during_conversion(
+        self, conversion_helper: ConversionTestHelper
+    ) -> None:
+        """Converted content whose record was deleted mid-conversion is discarded."""
+        file_metadata = create_file_metadata()
+        storage_key = f"orchestrator-{file_metadata.id}-content.md"
+
+        conversion_helper.setup_file_loading(b"PDF content")
+        conversion_helper.setup_converter("PDFConverter", create_success_result("# Converted", 400))
+        conversion_helper.setup_file_storage(storage_key)
+
+        async def record_removed(_file_id: UUID) -> bool:
+            return False
+
+        conversion_state = await conversion_helper.service.convert_file(
+            file_metadata,
+            conversion_helper.status_updater,
+            record_checker=record_removed,
+        )
+
+        assert conversion_state == ConversionState.SKIPPED
+        conversion_helper.mock_retriever.delete_file.assert_awaited_once_with(storage_key)
+        # Only the CONVERTING status update happened; no status was written
+        # back for a record that no longer exists.
+        assert conversion_helper.status_updater.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_keeps_converted_content_when_record_still_exists(
+        self, conversion_helper: ConversionTestHelper
+    ) -> None:
+        """Converted content is kept when the record still exists at write time."""
+        file_metadata = create_file_metadata()
+        storage_key = f"orchestrator-{file_metadata.id}-content.md"
+
+        conversion_helper.setup_file_loading(b"PDF content")
+        conversion_helper.setup_converter("PDFConverter", create_success_result("# Converted", 400))
+        conversion_helper.setup_file_storage(storage_key)
+
+        async def record_present(_file_id: UUID) -> bool:
+            return True
+
+        conversion_state = await conversion_helper.service.convert_file(
+            file_metadata,
+            conversion_helper.status_updater,
+            record_checker=record_present,
+        )
+
+        assert conversion_state == ConversionState.SUCCESS
+        conversion_helper.mock_retriever.delete_file.assert_not_called()
+        assert file_metadata.status == FileStatus.CONVERTED
+        assert file_metadata.converted_content_path == storage_key
 
 
 class TestDocumentConversionServiceErrorHandling:

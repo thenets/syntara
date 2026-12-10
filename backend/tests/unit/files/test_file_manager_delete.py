@@ -55,8 +55,17 @@ class TestFileManagerDeleteFile:
         result = await file_manager_with_retriever.delete_file(metadata.id, session)
 
         assert result is metadata
-        assert mock_retriever.delete_file.await_count == 2
-        mock_retriever.delete_file.assert_has_awaits([call("file-id-doc.pdf"), call("file-id-content.md")])
+        # The original object, the recorded converted path, and the
+        # conventional converted-content key (derived from the file id) are
+        # all removed.
+        assert mock_retriever.delete_file.await_count == 3
+        mock_retriever.delete_file.assert_has_awaits(
+            [
+                call("file-id-doc.pdf"),
+                call("file-id-content.md"),
+                call(f"orchestrator-{metadata.id}-content.md"),
+            ]
+        )
         session.delete.assert_awaited_once_with(metadata)
         session.commit.assert_awaited_once()
 
@@ -96,7 +105,9 @@ class TestFileManagerDeleteFile:
 
         await file_manager_with_retriever.delete_file(metadata.id, session)
 
-        assert order == ["db_delete", "db_commit", "s3_delete"]
+        # The record is removed and committed first, then every storage
+        # object (original file plus the conventional converted-content key).
+        assert order == ["db_delete", "db_commit", "s3_delete", "s3_delete"]
 
     @pytest.mark.asyncio
     async def test_delete_file_not_found_raises(
@@ -132,12 +143,69 @@ class TestFileManagerDeleteFile:
         session.get = AsyncMock(return_value=metadata)
         session.delete = AsyncMock()
         session.commit = AsyncMock()
-        mock_retriever.delete_file = AsyncMock(side_effect=[True, FileError("converted missing")])
+        mock_retriever.delete_file = AsyncMock(side_effect=[True, FileError("converted missing"), True])
 
         await file_manager_with_retriever.delete_file(metadata.id, session)
 
         session.delete.assert_awaited_once_with(metadata)
         session.commit.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_delete_file_removes_converted_content_key_when_unrecorded(
+        self,
+        file_manager_with_retriever: FileManager,
+        mock_retriever: AsyncMock,
+    ) -> None:
+        """The id-derived converted-content key is deleted even when unrecorded."""
+        file_id = uuid4()
+        metadata = FileMetadata(
+            id=file_id,
+            filename="doc.pdf",
+            mime_type="application/pdf",
+            size_bytes=10,
+            file_path="file-id-doc.pdf",
+            converted_content_path=None,
+            status=FileStatus.CONVERTING,
+            project_id=uuid4(),
+        )
+        session = AsyncMock()
+        session.get = AsyncMock(return_value=metadata)
+        session.delete = AsyncMock()
+        session.commit = AsyncMock()
+
+        await file_manager_with_retriever.delete_file(file_id, session)
+
+        mock_retriever.delete_file.assert_any_call(f"orchestrator-{file_id}-content.md")
+        assert mock_retriever.delete_file.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_delete_file_removes_converted_content_key_once_when_recorded(
+        self,
+        file_manager_with_retriever: FileManager,
+        mock_retriever: AsyncMock,
+    ) -> None:
+        """The recorded converted-content key is deleted exactly once."""
+        file_id = uuid4()
+        converted_key = f"orchestrator-{file_id}-content.md"
+        metadata = FileMetadata(
+            id=file_id,
+            filename="doc.pdf",
+            mime_type="application/pdf",
+            size_bytes=10,
+            file_path="file-id-doc.pdf",
+            converted_content_path=converted_key,
+            status=FileStatus.CONVERTED,
+            project_id=uuid4(),
+        )
+        session = AsyncMock()
+        session.get = AsyncMock(return_value=metadata)
+        session.delete = AsyncMock()
+        session.commit = AsyncMock()
+
+        await file_manager_with_retriever.delete_file(file_id, session)
+
+        assert mock_retriever.delete_file.await_count == 2
+        mock_retriever.delete_file.assert_has_awaits([call("file-id-doc.pdf"), call(converted_key)])
 
     @pytest.mark.asyncio
     async def test_delete_file_continues_if_primary_storage_cleanup_fails(
@@ -159,14 +227,14 @@ class TestFileManagerDeleteFile:
         session.get = AsyncMock(return_value=metadata)
         session.delete = AsyncMock()
         session.commit = AsyncMock()
-        mock_retriever.delete_file = AsyncMock(side_effect=[FileError("object missing"), True])
+        mock_retriever.delete_file = AsyncMock(side_effect=[FileError("object missing"), True, True])
 
         result = await file_manager_with_retriever.delete_file(metadata.id, session)
 
         assert result is metadata
         session.delete.assert_awaited_once_with(metadata)
         session.commit.assert_awaited_once()
-        assert mock_retriever.delete_file.await_count == 2
+        assert mock_retriever.delete_file.await_count == 3
 
 
 class TestFileManagerIsProjectDeleted:
