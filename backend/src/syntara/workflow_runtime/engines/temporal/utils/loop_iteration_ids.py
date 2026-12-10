@@ -34,6 +34,12 @@ if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
 LOOP_ITERATION_UNIQUE_IDS_PATCH = "loop-iteration-unique-ids"
+# Version marker for once-per-iteration scheduling of multi-predecessor loop
+# body nodes. Histories created before this patch scheduled a body join on
+# every incoming edge completion and released a body converge gate against a
+# predecessor's previous-iteration output; their replay must keep those
+# scheduling decisions.
+LOOP_BODY_JOIN_PER_ITERATION_PATCH = "loop-body-join-per-iteration"
 RETRY_LOOP_RECORD_ACTIVITY_PREFIX = "__retry_loop_record__:"
 
 
@@ -59,6 +65,18 @@ def use_unique_loop_iteration_ids() -> bool:
     if not workflow.in_workflow():
         return True
     return workflow.patched(LOOP_ITERATION_UNIQUE_IDS_PATCH)
+
+
+def use_per_iteration_join_scheduling() -> bool:
+    """Return True while loop-body joins are scheduled once per iteration.
+
+    Outside a Temporal workflow (unit tests) this returns True so scheduling
+    helpers exercise the per-iteration path by default; in-flight histories
+    recorded before the patch keep their original scheduling decisions.
+    """
+    if not workflow.in_workflow():
+        return True
+    return workflow.patched(LOOP_BODY_JOIN_PER_ITERATION_PATCH)
 
 
 _LOOP_ITERATION_SUFFIX_PATTERN = r"(?:_iter_|#iter-)\d+"

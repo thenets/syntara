@@ -63,6 +63,8 @@ class WorkflowConvergeMixin:
 
     def _source_temporal_activity_id(self, node: ActivityNode) -> str: ...  # type: ignore[empty-body]
 
+    def _namespace_is_current_occurrence(self, node_id: str) -> bool: ...  # type: ignore[empty-body]
+
     def _record_input_history(self, node: ActivityNode, resolved_parameters: dict[str, Any]) -> None: ...
 
     def _inputs_recorded_for_current_occurrence(self, node: ActivityNode) -> bool: ...  # type: ignore[empty-body]
@@ -411,22 +413,36 @@ class WorkflowConvergeMixin:
         return control.get("next_port") == "iterate"
 
     def _all_predecessors_terminal(self, predecessor_ids: list[str]) -> bool:
-        """Check if every predecessor has reached a terminal state (completed, failed, or skipped)."""
+        """Check if every predecessor has reached a terminal state (completed, failed, or skipped).
+
+        A loop-body predecessor whose published output belongs to an earlier
+        iteration is not terminal: the current iteration will re-run it.
+        """
         return all(
             p in self.skipped_nodes
             or p in self.failed_nodes
-            or (self.resolver.has_namespace(p) and not self._is_loop_still_iterating(p))
+            or (
+                self.resolver.has_namespace(p)
+                and not self._is_loop_still_iterating(p)
+                and self._namespace_is_current_occurrence(p)
+            )
             for p in predecessor_ids
         )
 
     def _count_successful_predecessors(self, predecessor_ids: list[str]) -> int:
-        """Count predecessors that completed successfully (not failed, not skipped)."""
+        """Count predecessors that completed successfully (not failed, not skipped).
+
+        Only outputs produced in the current loop iteration count as successes,
+        so a gate evaluated mid-iteration cannot fire against a previous
+        iteration's output.
+        """
         return sum(
             1
             for p in predecessor_ids
             if p not in self.skipped_nodes
             and self.resolver.has_namespace(p)
             and not self._is_loop_still_iterating(p)
+            and self._namespace_is_current_occurrence(p)
             and (p not in self.failed_nodes or p in self._cof_failed_nodes)
         )
 

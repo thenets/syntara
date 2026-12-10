@@ -16,7 +16,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from syntara.workflow_core.graph import WorkflowGraph
+from syntara.workflow_core.graph import ActivityNode, WorkflowGraph
 from syntara.workflow_core.graph_backend import InMemoryGraphBackend
 from syntara.workflow_core.models import NodeType
 from syntara.workflow_core.utils.namespace_resolver import NamespaceResolver
@@ -1948,3 +1948,149 @@ class TestDetachInFlightPredecessors:
 
         assert "node_a" in wf._detached_nodes
         assert "node_b" not in wf._detached_nodes
+
+
+# ---------------------------------------------------------------------------
+# Tests: Loop body join scheduling
+# ---------------------------------------------------------------------------
+
+
+def _build_loop_fanin_graph(join_node_type: str) -> WorkflowGraph:
+    """Build a loop whose body fans in: loop -> [body_a, body_b] -> join -> loop.
+
+    Both body nodes sit on the loop's iterate port and feed one multi-successor
+    node (``join_node_type``), whose feedback edge returns to the controller.
+    The loop's complete port leads out of the body.
+    """
+    backend = InMemoryGraphBackend()
+    backend.add_node("trigger", {"id": "trigger", "type": "manual_trigger", "parameters": {}})
+    backend.add_node(
+        "loop_node",
+        {"id": "loop_node", "type": "loop", "parameters": {"type": "for_each", "items": ["x", "y"]}},
+    )
+    backend.add_node("body_a", {"id": "body_a", "type": "script_python", "parameters": {}})
+    backend.add_node("body_b", {"id": "body_b", "type": "script_python", "parameters": {}})
+    backend.add_node("join_node", {"id": "join_node", "type": join_node_type, "parameters": {}})
+    backend.add_node("after_loop", {"id": "after_loop", "type": "script_python", "parameters": {}})
+    backend.add_edge("trigger", "loop_node")
+    backend.add_edge("loop_node", "body_a", {"from_port": "iterate"})
+    backend.add_edge("loop_node", "body_b", {"from_port": "iterate"})
+    backend.add_edge("body_a", "join_node")
+    backend.add_edge("body_b", "join_node")
+    backend.add_edge("join_node", "loop_node", {"to_port": "iterate"})
+    backend.add_edge("loop_node", "after_loop", {"from_port": "complete"})
+    return WorkflowGraph(backend)
+
+
+def _loop_iterate_result(current_index: int, next_index: int) -> dict[str, Any]:
+    """Loop-control activity result routing the body into another iteration."""
+    return {
+        "output": {"iteration_count": current_index, "iteration_results": None},
+        "control": {"next_port": "iterate", "next_index": next_index, "current_index": current_index},
+    }
+
+
+def _loop_complete_result(final_index: int) -> dict[str, Any]:
+    """Loop-control activity result routing out of the body."""
+    return {
+        "output": {"iteration_count": final_index, "iteration_results": {}},
+        "control": {"next_port": "complete", "next_index": final_index, "current_index": final_index},
+    }
+
+
+async def _drive_completion(
+    wf: OrchestratorWorkflow,
+    graph: WorkflowGraph,
+    pending: dict[str, asyncio.Task[Any]],
+    node_id: str,
+    full_result: dict[str, Any],
+) -> None:
+    """Drive one node completion through the real completion pipeline.
+
+    The synthetic task first runs the real result-processing step (so loop
+    control data is stored exactly as a live activity would store it), then
+    the completion is handed to the scheduler like a finished Temporal task.
+    """
+
+    async def _synthetic_result() -> dict[str, Any]:
+        return wf._process_node_result(graph.get_node(node_id), full_result)
+
+    task = asyncio.ensure_future(_synthetic_result())
+    await task
+    stale = pending.pop(node_id, None)
+    if stale is not None:
+        stale.cancel()
+    pending[node_id] = task
+    await wf._process_completed_task(task, pending, graph)
+    # Give freshly scheduled tasks one event-loop tick so their executions
+    # are recorded.
+    await asyncio.sleep(0)
+
+
+class TestLoopBodyJoinScheduling:
+    """Multi-predecessor nodes inside a loop body execute once per iteration, not once per edge."""
+
+    def test_two_predecessor_join_runs_once_per_iteration(self) -> None:
+        """Two body nodes fanning into one join execute it once per iteration (2, not 4)."""
+        wf = _make_workflow()
+        graph = _build_loop_fanin_graph("script_python")
+        executed: list[str] = []
+
+        async def fake_execute_node(node: ActivityNode, graph: WorkflowGraph) -> dict[str, Any]:
+            executed.append(node.id)
+            return {}
+
+        async def scenario() -> None:
+            pending: dict[str, asyncio.Task[Any]] = {}
+            # Iteration 0: body_a feeds the join, the join completes before
+            # body_b does, then body_b completes.
+            await _drive_completion(wf, graph, pending, "loop_node", _loop_iterate_result(0, 1))
+            await _drive_completion(wf, graph, pending, "body_a", {"output": {"result": "a-0"}})
+            await _drive_completion(wf, graph, pending, "join_node", {"output": {"merged": "j-0"}})
+            await _drive_completion(wf, graph, pending, "body_b", {"output": {"result": "b-0"}})
+            assert executed.count("join_node") == 1, "join re-scheduled within iteration 0"
+
+            # Iteration 1: same interleaving — the join completes before body_b.
+            await _drive_completion(wf, graph, pending, "loop_node", _loop_iterate_result(1, 2))
+            await _drive_completion(wf, graph, pending, "body_a", {"output": {"result": "a-1"}})
+            await _drive_completion(wf, graph, pending, "join_node", {"output": {"merged": "j-1"}})
+            await _drive_completion(wf, graph, pending, "body_b", {"output": {"result": "b-1"}})
+            await _drive_completion(wf, graph, pending, "loop_node", _loop_complete_result(2))
+
+        with patch.object(wf, "_execute_node", fake_execute_node):
+            asyncio.run(scenario())
+
+        assert executed.count("join_node") == 2
+
+    def test_converge_joins_once_per_iteration(self) -> None:
+        """A converge inside a loop body waits per iteration and runs once per iteration (2, not 3)."""
+        wf = _make_workflow()
+        graph = _build_loop_fanin_graph("converge")
+        executed: list[str] = []
+
+        async def fake_execute_node(node: ActivityNode, graph: WorkflowGraph) -> dict[str, Any]:
+            executed.append(node.id)
+            return {}
+
+        async def scenario() -> None:
+            pending: dict[str, asyncio.Task[Any]] = {}
+            # Iteration 0: the gate fires only after both body nodes completed.
+            await _drive_completion(wf, graph, pending, "loop_node", _loop_iterate_result(0, 1))
+            await _drive_completion(wf, graph, pending, "body_a", {"output": {"result": "a-0"}})
+            await _drive_completion(wf, graph, pending, "body_b", {"output": {"result": "b-0"}})
+            await _drive_completion(wf, graph, pending, "join_node", {"output": {"merged": "c-0"}})
+            assert executed.count("join_node") == 1, "converge re-scheduled within iteration 0"
+
+            # Iteration 1: body_a completes first — the converge must not fire
+            # against body_b's previous-iteration output.
+            await _drive_completion(wf, graph, pending, "loop_node", _loop_iterate_result(1, 2))
+            await _drive_completion(wf, graph, pending, "body_a", {"output": {"result": "a-1"}})
+            assert "join_node" not in pending, "converge scheduled before all predecessors completed this iteration"
+            await _drive_completion(wf, graph, pending, "body_b", {"output": {"result": "b-1"}})
+            await _drive_completion(wf, graph, pending, "join_node", {"output": {"merged": "c-1"}})
+            await _drive_completion(wf, graph, pending, "loop_node", _loop_complete_result(2))
+
+        with patch.object(wf, "_execute_node", fake_execute_node):
+            asyncio.run(scenario())
+
+        assert executed.count("join_node") == 2

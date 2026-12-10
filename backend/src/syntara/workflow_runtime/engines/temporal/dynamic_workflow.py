@@ -76,6 +76,7 @@ from syntara.workflow_runtime.engines.temporal.utils.loop_iteration_ids import (
     loop_index_chain,
     retry_loop_record_node_id,
     strip_loop_iteration_suffixes,
+    use_per_iteration_join_scheduling,
 )
 from syntara.workflow_runtime.engines.unified_eval import safe_eval_with_namespace
 from syntara.workflows.utils.loop_iteration_names import strip_iteration_suffix
@@ -256,6 +257,13 @@ class OrchestratorWorkflow(WorkflowRetryMixin, WorkflowConvergeMixin, WorkflowAp
         self.failed_node_temporal_ids: dict[str, str] = {}
         self.loop_state: dict[str, LoopState] = {}
         self.loop_body_map: dict[str, str] = {}
+        # Loop occurrence bookkeeping (canvas node -> iteration-scoped key).
+        # ``_loop_occurrence_scheduled`` remembers the iteration a scheduled
+        # occurrence belongs to; ``_loop_occurrence_completed`` remembers the
+        # iteration a published output belongs to. Both drive once-per-iteration
+        # scheduling of multi-predecessor body nodes.
+        self._loop_occurrence_scheduled: dict[str, str] = {}
+        self._loop_occurrence_completed: dict[str, str] = {}
         self.loop_iteration_results: dict[str, dict[str, list[Any]]] = {}
         self._timeout_tasks: dict[str, asyncio.Task[Any]] = {}
         self._timed_out_converge_nodes: set[str] = set()
@@ -429,6 +437,7 @@ class OrchestratorWorkflow(WorkflowRetryMixin, WorkflowConvergeMixin, WorkflowAp
 
         completed_output = {**output, "status": "completed"}
         self.resolver.set_namespace(completed_node_id, completed_output)
+        self._record_completed_occurrence(completed_node_id)
         self.activity_output_history.setdefault(completed_node_id, []).append(copy.deepcopy(completed_output))
         completed_node = graph.get_node(completed_node_id)
         if completed_node.type == NodeType.APPROVAL:
@@ -1050,6 +1059,7 @@ class OrchestratorWorkflow(WorkflowRetryMixin, WorkflowConvergeMixin, WorkflowAp
             workflow.logger.info(f"Scheduling node: {successor.id} (type: {successor.type})")
             task = asyncio.create_task(self._execute_node(node=successor, graph=graph))
             pending_tasks[successor.id] = task
+            self._record_scheduled_occurrence(successor.id)
             if successor.type in _EXECUTION_PLANE_SUPPORTED_NODE_TYPES:
                 self._active_ep_nodes.add(successor.id)
             self._handle_converge_timeout(successor.id, graph, pending_tasks)
@@ -1134,7 +1144,7 @@ class OrchestratorWorkflow(WorkflowRetryMixin, WorkflowConvergeMixin, WorkflowAp
             or (
                 self.resolver.has_namespace(node_id)
                 and not is_loop_iterate
-                and completed_node_id not in self.loop_body_map
+                and self._successor_already_ran(node_id, completed_node_id)
             )
         ):
             return True
@@ -1144,9 +1154,73 @@ class OrchestratorWorkflow(WorkflowRetryMixin, WorkflowConvergeMixin, WorkflowAp
             # It compares the source occurrence only after enough predecessor
             # state is available; returning False early would release successors
             # before sibling branches have finished restoring.
+            if not is_loop_iterate and use_per_iteration_join_scheduling() and self._ran_in_current_iteration(node_id):
+                return True
             return self._handle_converge_successor(node_id, successor, graph, pending_tasks)
 
         return False
+
+    def _current_loop_occurrence_key(self, node_id: str) -> str:
+        """Iteration-scoped identity of this node's current loop occurrence."""
+        return join_loop_iteration_id(node_id, loop_index_chain(node_id, self.loop_body_map, self.node_control_data))
+
+    def _record_scheduled_occurrence(self, node_id: str) -> None:
+        """Remember the loop iteration a freshly scheduled occurrence belongs to."""
+        scheduled = getattr(self, "_loop_occurrence_scheduled", None)
+        if scheduled is None:
+            scheduled = {}
+            self._loop_occurrence_scheduled = scheduled
+        scheduled[node_id] = self._current_loop_occurrence_key(node_id)
+
+    def _record_completed_occurrence(self, node_id: str) -> None:
+        """Remember the loop iteration a published output belongs to."""
+        completed = getattr(self, "_loop_occurrence_completed", None)
+        if completed is None:
+            completed = {}
+            self._loop_occurrence_completed = completed
+        completed[node_id] = self._current_loop_occurrence_key(node_id)
+
+    def _ran_in_current_iteration(self, node_id: str) -> bool:
+        """Whether this node was already scheduled for its current loop iteration."""
+        scheduled = getattr(self, "_loop_occurrence_scheduled", {}).get(node_id)
+        return scheduled is not None and scheduled == self._current_loop_occurrence_key(node_id)
+
+    def _successor_already_ran(self, node_id: str, completed_node_id: str) -> bool:
+        """Whether an already-published namespace blocks scheduling the successor.
+
+        Outside loop bodies the first predecessor to complete wins, so a join
+        that already published output is not scheduled again when a later
+        predecessor completes. Inside a loop body the same rule applies per
+        iteration: a successor that already ran in the current iteration is
+        skipped, while a new iteration may legitimately run it again.
+        """
+        if completed_node_id not in self.loop_body_map:
+            return True
+        if not use_per_iteration_join_scheduling():
+            return False
+        return self._ran_in_current_iteration(node_id)
+
+    def _namespace_is_current_occurrence(self, node_id: str) -> bool:
+        """Whether a node's published output belongs to its current loop occurrence.
+
+        A loop body overwrites the canvas namespace every iteration, so a
+        predecessor whose latest run was an earlier iteration has not yet
+        produced this iteration's output and must not satisfy a converge gate.
+        Once the enclosing loop stops iterating, the last published output is
+        final. Nodes outside any loop body, and completions that predate
+        occurrence tracking (restored or pre-resolved nodes), keep their
+        published output.
+        """
+        if node_id not in self.loop_body_map:
+            return True
+        if not use_per_iteration_join_scheduling():
+            return True
+        completed = getattr(self, "_loop_occurrence_completed", {}).get(node_id)
+        if completed is None:
+            return True
+        if completed == self._current_loop_occurrence_key(node_id):
+            return True
+        return not self._is_loop_still_iterating(self.loop_body_map[node_id])
 
     def _check_loop_body_completion(
         self,
@@ -1209,7 +1283,7 @@ class OrchestratorWorkflow(WorkflowRetryMixin, WorkflowConvergeMixin, WorkflowAp
             return None
 
         if self.resolver.has_namespace(pred_id):
-            return not self._is_loop_still_iterating(pred_id)
+            return not self._is_loop_still_iterating(pred_id) and self._namespace_is_current_occurrence(pred_id)
 
         if self._is_unreachable(pred_id, graph):
             self.skipped_nodes.add(pred_id)
