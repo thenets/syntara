@@ -4,6 +4,7 @@
 # its established helper seams while the transaction boundary lives here.
 # ruff: noqa: SLF001
 
+import math
 from typing import Any
 
 import structlog
@@ -15,6 +16,26 @@ from syntara.workflows.models.activity_execution import ActivityExecution
 from syntara.workflows.models.execution import Execution
 
 logger = structlog.stdlib.get_logger(__name__)
+
+
+def _sanitize_sync_payload(value: Any) -> Any:  # noqa: ANN401
+    """Normalize a value so PostgreSQL's JSONB columns accept it.
+
+    JSON has no representation for NaN or infinity: Python's json module writes
+    them as bare tokens that PostgreSQL rejects, and NUL bytes are invalid
+    inside JSONB strings. Replace non-finite floats with null and strip NUL
+    bytes so a well-formed activity result is never the reason a sync write
+    fails.
+    """
+    if isinstance(value, dict):
+        return {key: _sanitize_sync_payload(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_sync_payload(item) for item in value]
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, str) and "\x00" in value:
+        return value.replace("\x00", "")
+    return value
 
 
 class ActivityExecutionSynchronizer:
@@ -78,6 +99,16 @@ class ActivityExecutionSynchronizer:
                         updated_activities.append((activity, old_values))
                         if is_new:
                             new_iteration_activities.append(activity)
+
+                # Applied before the commit: an activity result carrying a value
+                # JSONB cannot store would fail the write on every retry, so the
+                # persisted payload is normalized here rather than trusted.
+                for activity, _old_values in updated_activities:
+                    activity.input_data = _sanitize_sync_payload(activity.input_data)
+                    activity.output_data = _sanitize_sync_payload(activity.output_data)
+                    activity.control_data = _sanitize_sync_payload(activity.control_data)
+                    if isinstance(activity.error_details, str) and "\x00" in activity.error_details:
+                        activity.error_details = activity.error_details.replace("\x00", "")
 
                 _, timed_out_activities, removed_entries = self.host._collect_terminal_activities(metadata)
 
