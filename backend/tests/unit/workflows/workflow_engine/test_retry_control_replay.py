@@ -761,6 +761,42 @@ def test_selected_failure_node_runs_at_its_failed_iteration() -> None:
     assert wf._should_restore_node("failed", graph) is False
 
 
+def test_every_failed_iteration_of_a_selected_step_re_runs() -> None:
+    """Under continue_on_failure a selected step owns several failed occurrence rows.
+
+    The source run kept iterating past earlier failures, so the recorded rows of
+    one selected step can be failed, completed and failed again. Each failed row
+    is itself an occurrence the caller selected: counting an earlier one as
+    "before" the last failure would restore its stale failure instead of
+    re-running it, and the retry would finish with the source run's failed rows
+    copied over unchanged.
+    """
+    wf = _make_workflow({"retry_from_execution_id": "src-1", "eligible_point_ids": ["failed#iter-2"]})
+    graph = _retry_inside_loop_graph()
+    wf.loop_body_map = {"failed": "loop_1"}
+    wf._loop_bodies = {"loop_1": {"failed"}}
+    wf._retry_source_statuses = {"failed": ActivityStatus.FAILED.value}
+    wf._retry_source_temporal_statuses = {
+        "failed_iter_0": ActivityStatus.FAILED.value,
+        "failed_iter_1": ActivityStatus.COMPLETED.value,
+        "failed_iter_2": ActivityStatus.FAILED.value,
+    }
+    wf._retry_selected_failure_paths = wf._selected_failure_iteration_paths()
+    assert wf._retry_selected_failure_paths == {"failed": [[0], [2]]}
+
+    # The earlier failed occurrence re-runs rather than restoring its failed row...
+    wf.node_control_data = {"loop_1": {"current_index": 0}}
+    assert wf._should_restore_node("failed", graph) is False
+    # ...and so does the last one.
+    wf.node_control_data = {"loop_1": {"current_index": 2}}
+    assert wf._should_restore_node("failed", graph) is False
+
+    # A completed iteration between the failures is not a selected occurrence,
+    # so it still restores instead of repeating its side effects.
+    wf.node_control_data = {"loop_1": {"current_index": 1}}
+    assert wf._should_restore_node("failed", graph) is True
+
+
 async def test_a_restored_control_node_stays_a_candidate(mock_wf: MagicMock) -> None:
     """The other direction: a node that does replay must keep its candidate slot."""
     wf = _make_workflow({"retry_from_execution_id": "src-1", "eligible_point_ids": ["step_2"]})
