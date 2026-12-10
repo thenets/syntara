@@ -1925,6 +1925,76 @@ class TestActivitySyncTerminalCleanup:
         assert 10 not in metadata.pending_activity_updates
 
     @pytest.mark.asyncio
+    async def test_completed_activity_output_nan_normalized_to_null(self) -> None:
+        """A completed activity whose output carries NaN still syncs, with NaN stored as null.
+
+        JSONB columns reject the bare NaN token that Python's json module
+        writes, so an unnormalized result would fail the commit on every retry
+        and the execution would never be synced.
+        """
+        activity = self._create_mock_activity_execution(activity_name="http-request-node")
+        self._mock_session_with_activities([activity])
+
+        handle = self._create_mock_handle(output_data={"status_code": 200, "duration": float("nan")})
+
+        metadata = create_test_metadata(
+            execution_id=self.execution_id,
+            activity_index_map={"http-request-node": 0},
+            pending_activity_updates={
+                10: {
+                    "activity_id": "http-request-node",
+                    "activity_name": "http-request-node",
+                    "status": ActivityStatus.COMPLETED,
+                    "started_at": datetime.now(UTC),
+                    "completed_at": datetime.now(UTC),
+                    "error_details": None,
+                    "retry_count": 0,
+                },
+            },
+        )
+
+        await self.service._sync_activities_to_db(metadata, handle)
+
+        assert activity.output_data == {"status_code": 200, "duration": None}
+        assert 10 not in metadata.pending_activity_updates
+
+    @pytest.mark.asyncio
+    async def test_completed_activity_output_nul_bytes_stripped(self) -> None:
+        """NUL bytes anywhere in an activity output are stripped before the write.
+
+        JSONB string values cannot contain NUL bytes, so a result embedding one
+        would fail the commit on every retry and the execution would never be
+        synced.
+        """
+        activity = self._create_mock_activity_execution(activity_name="http-request-node")
+        self._mock_session_with_activities([activity])
+
+        handle = self._create_mock_handle(
+            output_data={"body": "prefix\x00suffix", "nested": {"text": "a\x00b"}, "items": ["x\x00", "y"]}
+        )
+
+        metadata = create_test_metadata(
+            execution_id=self.execution_id,
+            activity_index_map={"http-request-node": 0},
+            pending_activity_updates={
+                10: {
+                    "activity_id": "http-request-node",
+                    "activity_name": "http-request-node",
+                    "status": ActivityStatus.COMPLETED,
+                    "started_at": datetime.now(UTC),
+                    "completed_at": datetime.now(UTC),
+                    "error_details": None,
+                    "retry_count": 0,
+                },
+            },
+        )
+
+        await self.service._sync_activities_to_db(metadata, handle)
+
+        assert activity.output_data == {"body": "prefixsuffix", "nested": {"text": "ab"}, "items": ["x", "y"]}
+        assert 10 not in metadata.pending_activity_updates
+
+    @pytest.mark.asyncio
     async def test_non_completed_activity_stays_in_pending(self) -> None:
         """Activities in non-terminal states (RUNNING, FAILED) remain in pending_activity_updates."""
         activity = self._create_mock_activity_execution(activity_name="running-node")
@@ -4820,6 +4890,120 @@ class TestMonitorExecutionRetry:
         assert len(metadata_instances) == 3
         assert all(m is self.metadata for m in metadata_instances)
         assert self.metadata.last_processed_event_id == 20
+
+
+class TestMonitorFatalErrorMarksExecutionTerminal:
+    """A fatal monitor error must move the execution to a terminal state.
+
+    When a non-transient error (for example a payload the database refuses to
+    store) kills the monitoring task, nothing is left to record the run's
+    remaining events. Without a terminal write the execution stays RUNNING
+    forever.
+    """
+
+    def setup_method(self) -> None:
+        """Set up test fixtures."""
+        self.service = ActivitySyncService(Mock(), Mock(), AsyncMock())
+        self.execution_id = uuid4()
+
+    def _mock_session_returning(self, execution: Mock) -> Mock:
+        """Create a mock session whose execution query returns the given record."""
+        execution_result = Mock()
+        execution_result.one_or_none.return_value = execution
+
+        mock_session = Mock()
+        mock_session.exec = AsyncMock(return_value=execution_result)
+        mock_session.commit = AsyncMock()
+        mock_session.rollback = AsyncMock()
+        mock_session.__aenter__ = AsyncMock(return_value=mock_session)
+        mock_session.__aexit__ = AsyncMock(return_value=None)
+        self.service.session_factory = Mock(return_value=mock_session)
+        return mock_session
+
+    @staticmethod
+    def _mock_execution(status: ExecutionStatus, activities: list[Mock] | None = None) -> Mock:
+        """Create a mock Execution record with plain-attribute fields."""
+        execution = Mock(spec=Execution)
+        execution.status = status
+        execution.created_at = datetime.now(UTC)
+        execution.activities = activities or []
+        return execution
+
+    @staticmethod
+    def _mock_pending_activity(activity_name: str, status: ActivityStatus) -> Mock:
+        """Create a mock ActivityExecution record with a plain activity_name."""
+        activity = Mock()
+        activity.activity_name = activity_name
+        activity.status = status
+        return activity
+
+    @pytest.mark.asyncio
+    async def test_unstoreable_payload_marks_execution_failed(self) -> None:
+        """A database write the payload itself breaks ends monitoring; the execution must reach FAILED."""
+        from sqlalchemy.exc import DataError
+
+        mock_execution = self._mock_execution(ExecutionStatus.RUNNING)
+        mock_session = self._mock_session_returning(mock_execution)
+
+        metadata = create_test_metadata(execution_id=self.execution_id)
+
+        with (
+            patch.object(self.service, "_initialize_monitoring", new_callable=AsyncMock, return_value=metadata),
+            patch.object(self.service, "_history_event_producer", side_effect=_make_mock_producer()),
+            patch.object(self.service, "_publish_snapshot", new_callable=AsyncMock) as mock_snapshot,
+            patch.object(
+                self.service,
+                "_sync_activities_to_db",
+                new_callable=AsyncMock,
+                side_effect=DataError("", [], Exception("invalid input syntax for type json")),
+            ),
+        ):
+            await self.service._monitor_execution(self.execution_id, "temporal-wf-id")
+
+        assert mock_execution.status == ExecutionStatus.FAILED
+        mock_session.commit.assert_awaited()
+        mock_snapshot.assert_called_once_with(self.execution_id, "final_snapshot")
+
+    @pytest.mark.asyncio
+    async def test_unstoreable_payload_marks_pending_sync_node_failed(self) -> None:
+        """The node whose update could not be persisted is recorded as FAILED, not left dangling."""
+        from sqlalchemy.exc import DataError
+
+        node = self._mock_pending_activity("http-request-node", ActivityStatus.PENDING)
+        mock_execution = self._mock_execution(ExecutionStatus.RUNNING, activities=[node])
+        self._mock_session_returning(mock_execution)
+
+        metadata = create_test_metadata(
+            execution_id=self.execution_id,
+            pending_activity_updates={
+                10: {
+                    "activity_id": "http-request-node",
+                    "activity_name": "http-request-node",
+                    "status": ActivityStatus.COMPLETED,
+                    "started_at": datetime.now(UTC),
+                    "completed_at": datetime.now(UTC),
+                    "error_details": None,
+                    "retry_count": 0,
+                },
+            },
+        )
+
+        with (
+            patch.object(self.service, "_initialize_monitoring", new_callable=AsyncMock, return_value=metadata),
+            patch.object(self.service, "_history_event_producer", side_effect=_make_mock_producer()),
+            patch.object(self.service, "_publish_snapshot", new_callable=AsyncMock),
+            patch.object(
+                self.service,
+                "_sync_activities_to_db",
+                new_callable=AsyncMock,
+                side_effect=DataError("", [], Exception("invalid input syntax for type json")),
+            ),
+        ):
+            await self.service._monitor_execution(self.execution_id, "temporal-wf-id")
+
+        assert node.status == ActivityStatus.FAILED
+        assert node.error_details is not None
+        assert mock_execution.status == ExecutionStatus.FAILED
 
 
 class TestPendingSyncEventIds:

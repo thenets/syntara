@@ -2,12 +2,15 @@
 
 import asyncio
 import secrets
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
 import structlog
 from sqlalchemy.exc import InterfaceError, OperationalError
 from sqlalchemy.exc import TimeoutError as SATimeoutError
+from sqlalchemy.orm import selectinload
+from sqlmodel import select
 from temporalio.api.enums.v1 import EventType
 from temporalio.api.history.v1 import HistoryEvent
 from temporalio.client import WorkflowHandle, WorkflowQueryFailedError, WorkflowQueryRejectedError
@@ -22,6 +25,8 @@ from syntara.workflow_runtime.engines.temporal.services.activity_sync_types impo
     SyntheticActivityStarted,
     SyntheticPartialOutput,
 )
+from syntara.workflow_runtime.engines.temporal.utils.datetime import ensure_timezone_aware
+from syntara.workflows.models.execution import Execution, ExecutionStatus
 
 logger = structlog.stdlib.get_logger(__name__)
 
@@ -30,6 +35,8 @@ _MONITOR_RETRY_BASE_DELAY_S = 1.0
 _MONITOR_RETRY_MAX_DELAY_S = 30.0
 _MONITOR_RETRY_BACKOFF_FACTOR = 2.0
 _MONITOR_RETRY_JITTER_FACTOR = 0.5
+
+_FATAL_MONITOR_ERROR_DETAILS = "Activity results could not be persisted; execution was marked failed"
 
 
 class ActivitySyncMonitorMixin:
@@ -46,6 +53,9 @@ class ActivitySyncMonitorMixin:
     _schedule_describe_probe: Any
     _process_synthetic_activity_started: Any
     _process_synthetic_partial_output: Any
+    _finalize_non_terminal_activities: Any
+    _publish_snapshot: Any
+    session_factory: Any
     _TRIGGER_ACTIVITY_TYPES: Any
     _extract_failed_activities_from_event: Any
     _extract_failed_activity_inputs_from_event: Any
@@ -343,6 +353,7 @@ class ActivitySyncMonitorMixin:
             request_id: Optional X-Request-Id from the originating HTTP request
 
         """
+        metadata: ExecutionMonitorMetadata | None = None
         try:
             logger.info(
                 "Starting activity monitor for execution (temporal)",
@@ -387,6 +398,61 @@ class ActivitySyncMonitorMixin:
             )
         except Exception:
             logger.exception("Error monitoring execution", execution_id=execution_id)
+            await self._mark_execution_failed_after_monitor_error(execution_id, metadata)
+
+    async def _mark_execution_failed_after_monitor_error(
+        self,
+        execution_id: UUID,
+        metadata: ExecutionMonitorMetadata | None,
+    ) -> None:
+        """Move an execution to FAILED after a fatal monitoring error (best effort).
+
+        Whatever escaped the monitor loop was not transient, so this task is the
+        last component that will ever record the run's remaining events: without
+        this write the execution stays RUNNING forever. Activities whose updates
+        were still pending are recorded as FAILED with the sync error; the rest
+        are finalized the same way as when a workflow reaches its close event.
+        Never raises, because the caller is already unwinding a fatal error.
+        """
+        terminal_states = {
+            ExecutionStatus.COMPLETED,
+            ExecutionStatus.COMPLETED_WITH_ERRORS,
+            ExecutionStatus.FAILED,
+            ExecutionStatus.CANCELLED,
+        }
+        failed_node_map = {
+            data["activity_id"]: _FATAL_MONITOR_ERROR_DETAILS
+            for data in (metadata.pending_activity_updates.values() if metadata else ())
+            if isinstance(data, dict) and data.get("activity_id")
+        }
+        stored = False
+        try:
+            async with self.session_factory() as session:
+                query = select(Execution).where(Execution.id == execution_id)
+                query = query.options(selectinload(Execution.activities))  # type: ignore[arg-type]
+                result = await session.exec(query)
+                execution = result.one_or_none()
+                if not execution or execution.status in terminal_states:
+                    return
+
+                completed_at = ensure_timezone_aware(datetime.now(UTC))
+                if execution.created_at is not None and completed_at <= execution.created_at:
+                    completed_at = execution.created_at + timedelta(microseconds=1)
+
+                execution.status = ExecutionStatus.FAILED
+                execution.completed_at = completed_at
+                execution.error_details = _FATAL_MONITOR_ERROR_DETAILS
+                execution.updated_at = ensure_timezone_aware(datetime.now(UTC))
+                self._finalize_non_terminal_activities(execution, execution_id, failed_node_map)
+                await session.commit()
+                stored = True
+        except Exception:
+            logger.exception(
+                "Failed to mark execution failed after monitor error",
+                execution_id=execution_id,
+            )
+        if stored:
+            await self._publish_snapshot(execution_id, "final_snapshot")
 
     async def _run_monitor_loop(
         self,
