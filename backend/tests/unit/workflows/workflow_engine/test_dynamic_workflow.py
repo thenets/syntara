@@ -1251,6 +1251,73 @@ class TestConvergeAnyStrategy:
         assert "node_b" not in wf.skipped_nodes
         assert "node_b" in wf._detached_nodes
 
+    @pytest.mark.asyncio
+    async def test_converge_any_cancels_detached_slow_branch(self) -> None:
+        """A fired ANY converge cancels the losing slow branch and records it skipped.
+
+        The fast branch (node_a) satisfies n_required=1 while the slow branch
+        (node_b) is still in flight. The slow branch must be cancelled — not
+        left running to completion — and recorded as skipped so it can never be
+        published or synced as completed.
+        """
+        graph = self._build_any_converge_graph({"strategy": "any", "n_required": 1})
+        converge_node = graph.get_node("converge_node")
+        wf = _make_workflow()
+        wf._build_converge_branch_nodes_index(graph)
+        wf.resolver.set_namespace("node_a", {"status": "completed"})
+
+        async def slow_branch() -> dict[str, Any]:
+            await asyncio.sleep(30)
+            return {"status": "completed"}
+
+        slow_task = asyncio.create_task(slow_branch())
+        pending: dict[str, asyncio.Task[Any]] = {"node_b": slow_task}
+
+        # Fast branch completion routes through the successor gate, which
+        # detaches the still-running slow branch.
+        is_loop_iterate = False
+        wf._should_skip_successor(converge_node, "node_a", is_loop_iterate, pending, graph)
+        assert "node_b" in wf._detached_nodes
+
+        await wf._remove_detached_tasks(pending, reason="converge detached")
+        for _ in range(5):
+            await asyncio.sleep(0)
+            if slow_task.done():
+                break
+
+        assert slow_task.cancelled()
+        assert "node_b" not in pending
+        assert "node_b" in wf.skipped_nodes
+        assert not wf.resolver.has_namespace("node_b")
+
+    @pytest.mark.asyncio
+    async def test_converge_any_detached_branch_finishing_with_winner_is_skipped(self) -> None:
+        """A detached branch that finishes in the wait batch of the winner is not published.
+
+        The slow branch can complete in the same workflow.wait done-set as the
+        fast branch, after the converge already fired and marked it detached.
+        Its output must be suppressed instead of overwriting the recorded
+        outcome with "completed" and scheduling its successors.
+        """
+        graph = self._build_any_converge_graph({"strategy": "any", "n_required": 1})
+        wf = _make_workflow()
+        wf._detached_nodes.add("node_b")
+
+        async def loser_branch() -> dict[str, Any]:
+            return {"status": "completed"}
+
+        task = asyncio.create_task(loser_branch())
+        await asyncio.sleep(0)  # branch finishes before the winner's batch is processed
+        pending: dict[str, asyncio.Task[Any]] = {"node_b": task}
+
+        with patch.object(wf, "_schedule_successors", new_callable=AsyncMock) as mock_sched:
+            await wf._process_completed_task(task, pending, graph)
+
+        assert "node_b" in wf.skipped_nodes
+        assert not wf.resolver.has_namespace("node_b")
+        assert "node_b" not in pending
+        mock_sched.assert_not_called()
+
     def test_any_skips_do_not_count_toward_n_required(self) -> None:
         """Skipped predecessors do not count toward n_required; only successes count."""
         graph = self._build_any_converge_graph({"strategy": "any", "n_required": 2})

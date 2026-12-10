@@ -118,6 +118,22 @@ LOOP_WAIT_COMPLETION_ACTIVITY_ID_PATCH = "loop-wait-completion-activity-id"
 # keep matching those recorded activity inputs.
 AGENT_PROMPT_CREDENTIAL_SCRUB_PATCH = "agent-prompt-credential-scrub"
 
+# Version marker for cancelling detached in-flight branches when a converge fires
+# or fails. Older histories let them run to completion, so replay must keep
+# matching those recorded activity results instead of requesting cancellation.
+DETACHED_TASK_CANCEL_PATCH = "cancel-detached-tasks-on-converge"
+
+
+def _cancel_detached_tasks() -> bool:
+    """Return True for new executions; False when replaying pre-patch history.
+
+    Outside a Temporal workflow (unit tests) this returns True so the engine
+    exercises the cancellation path by default.
+    """
+    if not workflow.in_workflow():
+        return True
+    return workflow.patched(DETACHED_TASK_CANCEL_PATCH)
+
 
 def _parse_items(items: Any) -> Any:  # noqa: ANN401
     """Parse loop items from string JSON to a list if needed."""
@@ -377,6 +393,23 @@ class OrchestratorWorkflow(WorkflowRetryMixin, WorkflowConvergeMixin, WorkflowAp
             for task in done:
                 await self._process_completed_task(task, pending_tasks, graph)
 
+    def _record_detached_completion(self, task: asyncio.Task[Any], node_id: str) -> None:
+        """Discard a detached branch's terminal outcome and record it as skipped.
+
+        A losing branch can finish in the same wait batch as the converge
+        winner — after the detach marked it but before the loop removed it.
+        Its result must not be published or routed downstream; the node is
+        recorded as skipped like the losing branches that never started.
+        """
+        try:
+            task.result()
+        except asyncio.CancelledError:
+            pass
+        except Exception as outcome:  # noqa: BLE001
+            workflow.logger.debug(f"Discarding outcome of detached node {node_id}: {outcome}")
+        self.skipped_nodes.add(node_id)
+        workflow.logger.info(f"Detached node {node_id} finished after converge fired, recorded as skipped")
+
     async def _process_completed_task(
         self,
         task: asyncio.Task[Any],
@@ -390,6 +423,10 @@ class OrchestratorWorkflow(WorkflowRetryMixin, WorkflowConvergeMixin, WorkflowAp
 
         del pending_tasks[completed_node_id]
         self._active_ep_nodes.discard(completed_node_id)
+
+        if completed_node_id in self._detached_nodes and _cancel_detached_tasks():
+            self._record_detached_completion(task, completed_node_id)
+            return
 
         try:
             output = await task
@@ -900,16 +937,25 @@ class OrchestratorWorkflow(WorkflowRetryMixin, WorkflowConvergeMixin, WorkflowAp
         *,
         reason: str = "Workflow step detached",
     ) -> None:
-        """Remove detached in-flight tasks from the main loop without cancelling them.
+        """Stop detached in-flight tasks and record them as skipped.
 
-        When a converge node fires (ANY) or fails, in-flight predecessors keep
-        running in Temporal but no longer block the workflow from completing.
+        When a converge node fires (ANY) or fails, its losing in-flight branches
+        are cancelled so they stop consuming worker capacity, and recorded as
+        skipped so the node status does not depend on whether the detached
+        activity happened to finish first. Pre-patch replay keeps the old
+        detach-only behaviour so it keeps matching recorded histories.
         """
         detached = [nid for nid in pending_tasks if nid in self._detached_nodes]
         await self._cancel_execution_plane_work_nodes(detached, reason=reason)
+        cancel_detached = _cancel_detached_tasks()
         for nid in detached:
+            if cancel_detached:
+                pending_tasks[nid].cancel()
+                self.skipped_nodes.add(nid)
+                workflow.logger.info(f"Cancelled detached in-flight node {nid} (converge fired)")
+            else:
+                workflow.logger.info(f"Detached in-flight node {nid} from main loop (converge fired)")
             del pending_tasks[nid]
-            workflow.logger.info(f"Detached in-flight node {nid} from main loop (converge fired)")
 
     async def _cancel_execution_plane_work_nodes(self, node_ids: list[str], *, reason: str) -> None:
         """Best-effort cancel Execution Plane work for active EP-capable nodes."""
