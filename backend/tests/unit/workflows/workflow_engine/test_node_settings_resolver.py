@@ -1,9 +1,13 @@
 """Tests for node_settings_resolver pure functions."""
 
+import pytest
+
 from syntara.settings.catalog import SETTINGS_CATALOG
 from syntara.workflow_core.graph import ActivityNode
+from syntara.workflow_core.models import NodeSettingsCof, NodeType
 from syntara.workflow_runtime.engines.temporal.constants import DEFAULT_MAX_OUTPUT_BYTES
 from syntara.workflow_runtime.engines.temporal.node_settings_resolver import (
+    resolve_continue_on_failure,
     resolve_max_output_bytes,
     resolve_retry_policy,
 )
@@ -53,3 +57,35 @@ def test_resolve_max_output_bytes_non_script_node() -> None:
     node = ActivityNode(node_id="n", node_type="http_request", parameters={})
     result = resolve_max_output_bytes(node, {"workflow_engine.script_max_output_kb": 512})
     assert result == DEFAULT_MAX_OUTPUT_BYTES
+
+
+_GLOBAL_COF = {"workflow_engine.continue_on_failure": True}
+
+
+@pytest.mark.parametrize("routing_type", [NodeType.CONDITION, NodeType.SWITCH])
+def test_resolve_continue_on_failure_routing_node_ignores_global(routing_type: NodeType) -> None:
+    """Routing nodes have no continue_on_failure setting and never inherit the global default.
+
+    A condition/switch failure means no port was chosen; continuing would
+    schedule every branch as if all were taken. The catalog default only
+    covers nodes that actually support the setting.
+    """
+    node = ActivityNode(node_id="n", node_type=routing_type.value, parameters={})
+    assert resolve_continue_on_failure(node, _GLOBAL_COF) is False
+
+
+def test_resolve_continue_on_failure_supported_node_inherits_global() -> None:
+    """Nodes with a continue_on_failure setting (unset) still inherit the global default."""
+    node = ActivityNode(node_id="n", node_type="script_python", parameters={})
+    assert resolve_continue_on_failure(node, _GLOBAL_COF) is True
+
+
+def test_resolve_continue_on_failure_node_setting_overrides_global() -> None:
+    """An explicit per-node setting wins over the global default."""
+    node = ActivityNode(
+        node_id="n",
+        node_type="converge",
+        parameters={},
+        settings=NodeSettingsCof(continue_on_failure=False),
+    )
+    assert resolve_continue_on_failure(node, _GLOBAL_COF) is False
