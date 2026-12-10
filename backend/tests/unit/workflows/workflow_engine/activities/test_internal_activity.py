@@ -10,6 +10,7 @@ from uuid import uuid4
 import pytest
 from temporalio.exceptions import ApplicationError
 
+from syntara.agent_orchestrator.exceptions import CredentialResolutionError, LLMConfigurationError
 from syntara.core.config.base import Settings
 from syntara.core.models.principal import service_principal_id
 from syntara.workflow_runtime.engines.temporal.activities.internal_activity import (
@@ -114,6 +115,44 @@ class TestExecuteInternalActivity:
             )
 
         assert exc_info.value.type == "InvocationCancelledError"
+        assert exc_info.value.non_retryable
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize(
+        ("error", "error_type"),
+        [
+            (LLMConfigurationError("LLM model 'x' is disabled."), "LLMConfigurationError"),
+            (CredentialResolutionError("Credential 'x' is disabled."), "CredentialResolutionError"),
+        ],
+        ids=["llm_configuration_error", "credential_resolution_error"],
+    )
+    async def test_invocation_execution_raises_application_error_on_config_failure(
+        self,
+        error: Exception,
+        error_type: str,
+    ) -> None:
+        """LLM/credential configuration failures raise non-retryable ApplicationError.
+
+        Retrying cannot fix a permanent configuration problem, and the workflow
+        must fail so the execution is recorded with a failed outcome.
+        """
+        inv_id = uuid4()
+        mock_executor = AsyncMock()
+        mock_executor.execute_invocation.side_effect = error
+
+        with (
+            patch(
+                "syntara.agent_orchestrator.executor.invocation_executor.InvocationExecutor",
+                return_value=mock_executor,
+            ),
+            pytest.raises(ApplicationError, match=error_type) as exc_info,
+        ):
+            await execute_internal_activity(
+                {"activity": "invocation_execution", "input": {"invocation_id": str(inv_id)}},
+                None,
+            )
+
+        assert exc_info.value.type == error_type
         assert exc_info.value.non_retryable
 
 

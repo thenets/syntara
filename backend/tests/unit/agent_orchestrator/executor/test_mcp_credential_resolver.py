@@ -534,7 +534,11 @@ class TestInitOrchestrationEagerValidation:
 
     @pytest.mark.asyncio
     async def test_credential_resolution_error_marks_invocation_failed(self) -> None:
-        """CredentialResolutionError from eager validation returns None and marks invocation FAILED."""
+        """CredentialResolutionError from eager validation propagates and marks invocation FAILED.
+
+        The failure must also be emitted as a FAILED lifecycle audit event with the
+        error type, so the audit trail records it like any other invocation failure.
+        """
         executor = _make_executor()
 
         bad_cred_id = str(uuid4())
@@ -562,18 +566,22 @@ class TestInitOrchestrationEagerValidation:
             side_effect=CredentialResolutionError(f"Credential '{bad_cred_id}' not found."),
         ):
             with patch.object(executor, "_update_invocation_status", new_callable=AsyncMock) as mock_update:
-                with patch.object(
-                    type(executor),
-                    "_WorkflowSignalClient",
-                    create=True,
-                ):
+                with patch(
+                    "syntara.agent_orchestrator.executor.invocation_executor.AuditEventDispatcher.dispatch"
+                ) as mock_dispatch:
                     with patch(
                         "syntara.agent_orchestrator.executor.invocation_executor.WorkflowSignalClient"
                     ) as mock_signal:
                         mock_signal.send_failure_signal = AsyncMock()
-                        result = await executor._init_orchestration(invocation, ctx)
+                        with pytest.raises(CredentialResolutionError):
+                            await executor._init_orchestration(invocation, ctx)
 
-        assert result is None
         mock_update.assert_called_once()
         call_args = mock_update.call_args
         assert call_args[0][1] == InvocationStatus.FAILED
+
+        mock_dispatch.assert_called_once()
+        event = mock_dispatch.call_args[0][0]
+        assert event.status == InvocationStatus.FAILED
+        assert event.error_type == "CredentialResolutionError"
+        assert event.invocation_id == invocation.id

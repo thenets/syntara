@@ -384,13 +384,6 @@ class InvocationExecutor:
         # Log conversion failures but allow execution to proceed (FR-020)
         await self._log_conversion_failures(invocation, ctx)
 
-        # Initialize OrchestrationService - fail immediately if LLM not configured
-        init_result = await self._init_orchestration(invocation, ctx)
-        if init_result is None:
-            return
-
-        orchestration_service, llm_http_client = init_result
-
         # Execute orchestration with error handling
         workflow_id: UUID | None = extract_workflow_id(ctx)
         activity_id: str | None = ctx.activity_id
@@ -398,6 +391,7 @@ class InvocationExecutor:
         request_id: UUID | None = extract_request_id(ctx)
         if actor_context is None:
             actor_context = await self._get_actor_context_for_invocation(invocation)
+        llm_http_client: httpx.AsyncClient | None = None
         try:
             with audit_actor_context(
                 actor=actor_context,
@@ -406,6 +400,10 @@ class InvocationExecutor:
                 execution_id=execution_id,
                 request_id=request_id,
             ):
+                # Initialize OrchestrationService - fail immediately if LLM not
+                # configured. Runs inside the audit context so a configuration
+                # failure is attributed to the invoking actor and execution scope.
+                orchestration_service, llm_http_client = await self._init_orchestration(invocation, ctx)
                 await self._execute_orchestration(invocation, orchestration_service, ctx, actor_context)
         finally:
             if llm_http_client is not None:
@@ -683,15 +681,21 @@ class InvocationExecutor:
 
     async def _init_orchestration(
         self, invocation: Invocation, ctx: InvocationContextData
-    ) -> "tuple[OrchestrationService, httpx.AsyncClient | None] | None":
+    ) -> "tuple[OrchestrationService, httpx.AsyncClient | None]":
         """Initialise LLM and OrchestrationService, handling configuration failures.
 
         Extracts LLM credentials from invocation context_data (injected by the
         credential system via agentic_activity) and falls back to env vars.
 
-        Returns ``(OrchestrationService, optional httpx client)`` or ``None``
-        on failure.  The caller must close the httpx client when orchestration
-        completes.
+        Returns ``(OrchestrationService, optional httpx client)``.  The caller
+        must close the httpx client when orchestration completes.
+
+        Raises:
+            LLMConfigurationError, CredentialResolutionError: Re-raised after the
+                invocation is marked FAILED and a FAILED lifecycle audit event is
+                dispatched, so the execution is not recorded as a success.
+            InvocationCancelledError: If the invocation was already cancelled.
+
         """
         meta = ctx.metadata
 
@@ -779,9 +783,26 @@ class InvocationExecutor:
                     logger.exception("Failed to send cancellation signal", invocation_id=invocation.id)
                 raise InvocationCancelledError(str(invocation.id), phase="init_after_cancel") from e
 
+            # Emit the same FAILED lifecycle event as mid-execution failures so the
+            # audit trail records the failure with the invoking actor and scope.
+            AuditEventDispatcher.dispatch(
+                InvocationLifecycleEvent(
+                    session_id=invocation.session_id,
+                    invocation_id=invocation.id,
+                    execution_id=extract_execution_id(ctx),
+                    request_id=extract_request_id(ctx),
+                    status=InvocationStatus.FAILED,
+                    error_type=type(e).__name__,
+                    activity_id=ctx.activity_id,
+                    activity_name=ctx.activity_name,
+                )
+            )
+
             logger.exception("Invocation failed", invocation_id=invocation.id, error_message=str(e))
             await WorkflowSignalClient.send_failure_signal(cb_url, invocation.id, e)
-            return None
+            # Propagate the classified error so the executing workflow fails
+            # instead of completing and being audited as a success.
+            raise
 
     @staticmethod
     def _record_invocation_metrics(
