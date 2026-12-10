@@ -78,6 +78,7 @@ from syntara.workflow_runtime.engines.temporal.utils.loop_iteration_ids import (
     strip_loop_iteration_suffixes,
 )
 from syntara.workflow_runtime.engines.unified_eval import safe_eval_with_namespace
+from syntara.workflows.utils.loop_body_nodes import collect_loop_bodies
 from syntara.workflows.utils.loop_iteration_names import strip_iteration_suffix
 
 # Trigger types allowed for dynamic dispatch via Temporal activities.
@@ -289,6 +290,9 @@ class OrchestratorWorkflow(WorkflowRetryMixin, WorkflowConvergeMixin, WorkflowAp
         scope: set[str] = set()
         for target_id in self.stop_after_nodes:
             scope |= self._collect_ancestors(target_id, graph)
+            target_node = graph.get_node(target_id)
+            if target_node.type == NodeType.LOOP:
+                scope |= self._collect_loop_body_scope(target_id, graph)
         skipped: set[str] = set()
         for node in graph.get_all_nodes():
             if not node.type.endswith("_trigger") and node.id not in scope:
@@ -296,6 +300,19 @@ class OrchestratorWorkflow(WorkflowRetryMixin, WorkflowConvergeMixin, WorkflowAp
                 skipped.add(node.id)
         if skipped:
             workflow.logger.info(f"Nodes skipped (outside execution scope): {skipped}")
+
+    def _collect_loop_body_scope(self, loop_id: str, graph: WorkflowGraph) -> set[str]:
+        """Collect the body reachable from a loop's "iterate" port(s).
+
+        Loop feedback edges are excluded from the graph, so the ancestor walk
+        in _apply_execution_scope cannot reach body nodes from the loop's
+        predecessors. A loop target needs its body in scope to run iterations.
+        """
+        adjacency = {node.id: graph.get_successors(node.id) for node in graph.get_all_nodes()}
+        iterate_successors = {
+            loop_id: [successor.id for successor in graph.get_next_activities_by_port(loop_id, "iterate")]
+        }
+        return collect_loop_bodies(adjacency, iterate_successors).get(loop_id, set())
 
     async def _execute_trigger(
         self,
@@ -1021,12 +1038,16 @@ class OrchestratorWorkflow(WorkflowRetryMixin, WorkflowConvergeMixin, WorkflowAp
         if from_port and completed_node.type in (NodeType.CONDITION, NodeType.APPROVAL, NodeType.SWITCH):
             self._skip_non_taken_branches(completed_node_id, from_port, graph)
 
-        # Stop after nodes: return after branch-skipping but before scheduling successors
-        if completed_node_id in self.stop_after_nodes:
+        is_loop_iterate = completed_node.type == NodeType.LOOP and from_port == "iterate"
+
+        # Stop after nodes: return after branch-skipping but before scheduling successors.
+        # A loop routes via "iterate" for each body pass, so a loop target must
+        # keep scheduling its body; the execution stops when the loop routes
+        # via "complete", leaving post-loop successors unscheduled.
+        if completed_node_id in self.stop_after_nodes and not is_loop_iterate:
             return
 
         successors = graph.get_next_activities_by_port(completed_node_id, from_port)
-        is_loop_iterate = completed_node.type == NodeType.LOOP and from_port == "iterate"
 
         if is_loop_iterate:
             self._setup_loop_namespace(completed_node_id)
