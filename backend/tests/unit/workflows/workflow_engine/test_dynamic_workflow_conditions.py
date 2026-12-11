@@ -11,6 +11,7 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
+from temporalio.exceptions import ApplicationError
 
 from syntara.workflow_core.graph import WorkflowGraph
 from syntara.workflow_core.graph_backend import InMemoryGraphBackend
@@ -325,3 +326,51 @@ class TestStringConditionEvaluation:
         assert "false_branch" in pending
         assert "true_branch" not in pending
         assert "true_branch" in wf.skipped_nodes
+
+
+# ---------------------------------------------------------------------------
+# Tests: Failed condition routing under global continue-on-failure
+# ---------------------------------------------------------------------------
+
+
+_condition_failure_msg = "Condition expression failed"
+
+
+async def _raise_condition_failure() -> dict[str, Any]:
+    """Simulate the condition activity failing during expression evaluation."""
+    raise ApplicationError(_condition_failure_msg, type="ConfigError", non_retryable=True)
+
+
+class TestFailedConditionUnderGlobalContinueOnFailure:
+    """A failed condition must fail the workflow even with the global CoF default on.
+
+    Condition and switch nodes have no continue_on_failure setting, so picking a
+    branch is impossible when their evaluation fails: continuing would schedule
+    every successor as if all branches were taken.
+    """
+
+    def test_failed_condition_skips_both_branches_and_fails_workflow(self) -> None:
+        """A failed condition does not fan out to all successors; both branches are skipped."""
+        wf = _make_workflow()
+        wf._runtime_settings["workflow_engine.continue_on_failure"] = True
+        graph = _build_condition_graph()
+
+        loop = asyncio.new_event_loop()
+        pending: dict[str, asyncio.Task[Any]] = {}
+        try:
+            task = loop.create_task(_raise_condition_failure())
+            pending["cond"] = task
+            loop.run_until_complete(wf._process_completed_task(task, pending, graph))
+        finally:
+            for t in pending.values():
+                t.cancel()
+            loop.close()
+
+        assert "cond" in wf.failed_nodes
+        # No branch was scheduled and both are marked skipped.
+        assert "true_branch" not in pending
+        assert "false_branch" not in pending
+        assert "true_branch" in wf.skipped_nodes
+        assert "false_branch" in wf.skipped_nodes
+        # The failure was not absorbed, so the workflow ends failed.
+        assert wf._has_unhandled_failure is True

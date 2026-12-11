@@ -126,8 +126,13 @@ def resolve_continue_on_failure(node: ActivityNode, runtime_settings: dict[str, 
     """Return whether downstream nodes should continue after this node fails.
 
     Resolution: node.settings.continue_on_failure → global catalog default → False.
+    Routing nodes (condition/switch) have no continue_on_failure setting and never
+    inherit the global default: a failed routing decision has no chosen port, so
+    continuing would schedule every branch as if all were taken.
     """
-    if isinstance(node.settings, NodeSettingsCof) and node.settings.continue_on_failure is not None:
+    if not isinstance(node.settings, NodeSettingsCof):
+        return False
+    if node.settings.continue_on_failure is not None:
         return node.settings.continue_on_failure
     return bool(runtime_settings.get("workflow_engine.continue_on_failure", False))
 
