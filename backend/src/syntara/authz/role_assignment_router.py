@@ -330,6 +330,7 @@ async def list_role_assignments(
             list(visibility.self_group_ids) if visibility.has_self_scope and not visibility.unrestricted else None
         ),
         allowed_project_ids=visibility.allowed_project_ids if not visibility.unrestricted else None,
+        query_params_items=request.query_params.items(),
     )
 
     _redact_project_names(result["resources"], visibility.readable_project_ids)

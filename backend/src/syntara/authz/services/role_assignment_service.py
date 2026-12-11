@@ -1,6 +1,7 @@
 """Service for unified role assignment CRUD operations."""
 
 import builtins
+from collections.abc import Iterable
 from datetime import datetime
 from typing import Any
 from uuid import UUID
@@ -34,11 +35,27 @@ from syntara.core.utils.cursor import (
     encode_cursor,
     serialize_sort_value,
 )
+from syntara.core.utils.filters import (
+    BRACKET_PATTERN,
+    Filter,
+    FilterOperator,
+    apply_filters,
+    parse_filters,
+)
 from syntara.service_accounts.models.service_account import ServiceAccount
 
 logger = structlog.stdlib.get_logger(__name__)
 
 _SORTABLE_FIELDS = {"created_at", "principal_name", "principal_type", "role_name", "project_name", "scope"}
+
+# Pagination parameters handled by the list machinery, not by filtering.
+_PAGINATION_PARAMS = frozenset({"limit", "cursor", "sort", "include_total"})
+# Plain filter parameters consumed by the endpoint's typed query model.
+_TYPED_FILTER_PARAMS = frozenset(
+    {"principal_id", "group_id", "principal_name", "principal_type", "role_name", "project_id", "scope"}
+)
+# Bracket-notation contains filters applied over joined/resolved columns.
+_EXPRESSION_CONTAINS_FIELDS = frozenset({"principal_name", "role_name"})
 
 
 def _sort_value_from_row(row: Any, sort_field: str) -> str | None:  # noqa: ANN401
@@ -212,12 +229,24 @@ class RoleAssignmentService:
         restrict_user_id: UUID | None = None,
         restrict_group_ids: builtins.list[UUID] | None = None,
         allowed_project_ids: builtins.list[UUID] | None = None,
+        query_params_items: Iterable[tuple[str, str]] | None = None,
     ) -> dict[str, Any]:
         """Return a paginated, filtered, sorted list of role assignments.
 
         Visibility is controlled by restrict_user_id / restrict_group_ids /
         allowed_project_ids.  When all are None the caller sees everything.
+
+        ``query_params_items`` carries the raw request query parameters; when
+        provided they are validated so unknown filter fields, unsupported
+        bracket operators and malformed values are rejected instead of being
+        silently dropped.
         """
+        generic_filters = self._validate_list_query_params(dict(query_params_items) if query_params_items else {})
+
+        # Validate the sort parameter before any query runs so invalid sorts
+        # fail with a validation error rather than falling back silently.
+        sort_field, descending = self._parse_sort(sort)
+
         principal_name_col = self._principal_name_col()
 
         principal_type_col = self._principal_type_col()
@@ -253,12 +282,16 @@ class RoleAssignmentService:
             scope=scope,
         )
 
+        # Filters on assignment model columns (e.g. created_at[gt]=...) parsed
+        # from the raw query parameters; malformed values raise here.
+        if generic_filters:
+            base = apply_filters(base, generic_filters, RoleAssignment)
+
         total: int | None = None
         if include_total:
             count_result = await self.session.exec(select(func.count()).select_from(base.subquery()))
             total = count_result.one()
 
-        sort_field, descending = self._parse_sort(sort)
         sort_col = self._resolve_sort_col(sort_field, principal_name_col, scope_col, principal_type_col)
 
         id_col = RoleAssignment.id
@@ -695,13 +728,64 @@ class RoleAssignmentService:
         return sort_col.asc().nulls_first() if is_backward else sort_col.asc().nulls_last()  # type: ignore[attr-defined, unused-ignore]
 
     @staticmethod
+    def _validate_list_query_params(query_params: dict[str, str]) -> builtins.list[Filter]:
+        """Validate raw query parameters for the assignment list endpoint.
+
+        Pagination and typed filter parameters are accepted as-is; bracket
+        contains filters over resolved columns are consumed by the caller.
+        Bracket and plain filters on assignment model columns are parsed for
+        the shared filter machinery to apply, which also validates their
+        values. Anything else is rejected instead of being silently dropped.
+
+        Returns:
+            Filters to apply to the assignment query.
+
+        Raises:
+            SafeValueError: If unknown parameters or unsupported bracket
+                operators are found.
+
+        """
+        unknown_params: builtins.list[str] = []
+        filters: builtins.list[Filter] = []
+        filterable = RoleAssignment.__filterable_fields__
+        operators = frozenset(FilterOperator.__members__.values())
+
+        for param_name, raw_value in query_params.items():
+            if param_name in _PAGINATION_PARAMS or param_name in _TYPED_FILTER_PARAMS:
+                continue
+
+            bracket_match = BRACKET_PATTERN.match(param_name)
+
+            if bracket_match is not None:
+                field_name, operator = bracket_match.groups()
+                if field_name in _EXPRESSION_CONTAINS_FIELDS and operator == "contains":
+                    # Applied via the resolved principal/role name columns.
+                    continue
+                if field_name not in filterable or operator not in operators:
+                    unknown_params.append(param_name)
+                    continue
+            elif param_name not in filterable:
+                unknown_params.append(param_name)
+                continue
+
+            filters.extend(parse_filters({param_name: raw_value}, filterable))
+
+        if unknown_params:
+            params_str = ", ".join(sorted(unknown_params))
+            msg = f"Unknown query parameter(s): {params_str}"
+            raise SafeValueError(msg)
+
+        return filters
+
+    @staticmethod
     def _parse_sort(sort: str | None) -> tuple[str, bool]:
         if not sort:
             return "created_at", True
         descending = sort.startswith("-")
         field = sort.lstrip("-")
         if field not in _SORTABLE_FIELDS:
-            return "created_at", True
+            msg = f"Invalid sort field: {field}"
+            raise SafeValueError(msg)
         return field, descending
 
     @staticmethod
