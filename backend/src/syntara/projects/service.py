@@ -1,6 +1,6 @@
 """Project service for business logic."""
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from typing import Any
 from uuid import UUID
 
@@ -216,11 +216,22 @@ class ProjectService(BaseService):
 
             msg = "Default project cannot be deleted"
             raise DefaultProjectProtectionError(msg)
+        # Lock the project row for the rest of the transaction. Concurrent
+        # creates of project-scoped rows (credentials, files, workflows, ...)
+        # hold a key-share lock on this row, so they block until the deletion
+        # commits or rolls back and cannot trigger a foreign key violation at
+        # commit time after the cascade deletes have already run.
+        await self.session.exec(select(Project).where(Project.id == project_id).with_for_update())
         await self._check_no_active_executions(project_id)
         await self._check_credentials_not_referenced_by_integrations(project.id, project.name)
-        await self._cascade_cleanup_project_resources(project_id)
+        workflow_ids, file_rows = await self._cascade_cleanup_project_resources(project_id)
         await self.session.delete(project)
         await self.session.commit()
+        # External cleanup is best-effort and runs only after a successful
+        # commit: if the transaction rolls back, the project and its file
+        # metadata rows survive, so the stored content must survive with them.
+        await self._cleanup_temporal_schedules(project_id, workflow_ids)
+        await self._cleanup_file_storage(project_id, file_rows)
 
     async def _check_no_active_executions(self, project_id: UUID) -> None:
         """Raise 409 if the project has any non-terminal executions.
@@ -289,11 +300,13 @@ class ProjectService(BaseService):
 
         raise ProjectCredentialInUseError(project_name, credential_names, integration_names, total_count)
 
-    async def _cascade_cleanup_project_resources(self, project_id: UUID) -> None:  # noqa: PLR0915
+    async def _cascade_cleanup_project_resources(self, project_id: UUID) -> tuple[list[UUID], list[Any]]:  # noqa: PLR0915
         """Delete all project-scoped resources before hard-deleting the project.
 
         Uses bulk SQL for efficiency. Ordering respects FK constraints.
-        External side-effects (Temporal schedules, file storage) are best-effort.
+        External side-effects (Temporal schedules, file storage) are NOT
+        performed here: the targets they need are collected and returned so the
+        caller can clean them up only after the transaction commits.
         """
         from sqlalchemy import func as sa_func  # noqa: PLC0415
         from sqlmodel import col  # noqa: PLC0415
@@ -336,11 +349,11 @@ class ProjectService(BaseService):
 
         await delete_execution_plane_work_items(owner_field="project_id", owner_id=project_id)
 
-        # --- External cleanup (best-effort, must run BEFORE DB deletes) ---
-        # _cleanup_file_storage reads FileMetadata rows to get storage paths,
-        # so it must precede the file_metadata DELETE below.
-        await self._cleanup_temporal_schedules(project_id)
-        await self._cleanup_file_storage(project_id)
+        # --- External cleanup target collection ---
+        # Storage objects and Temporal schedules are removed by the caller
+        # only after the transaction commits, so the rows carrying their
+        # paths/ids are collected here before the deletes below drop them.
+        # Workflow ids come from the row locks taken above.
 
         # --- Delete child resources (order respects FK constraints) ---
 
@@ -391,7 +404,9 @@ class ProjectService(BaseService):
             await self.session.exec(delete(EncryptedSecret).where(col(EncryptedSecret.secret_id).in_(secret_ids)))
             await self.session.exec(delete(Secret).where(col(Secret.id).in_(secret_ids)))
 
-        # 6. File metadata
+        # 6. File metadata (collect storage paths before dropping the rows)
+        file_rows_result = await self.session.exec(select(FileMetadata).where(FileMetadata.project_id == project_id))
+        file_rows = list(file_rows_result.all())
         await self.session.exec(
             delete(FileMetadata).where(FileMetadata.project_id == project_id)  # type: ignore[arg-type]
         )
@@ -429,15 +444,14 @@ class ProjectService(BaseService):
 
         logger.info("Cascade-deleted project resources", project_id=str(project_id))
 
-    async def _cleanup_temporal_schedules(self, project_id: UUID) -> None:
-        """Best-effort cleanup of Temporal scheduled triggers for all project workflows."""
+        return locked_wf_ids, file_rows
+
+    async def _cleanup_temporal_schedules(self, project_id: UUID, workflow_ids: list[UUID]) -> None:
+        """Best-effort cleanup of Temporal scheduled triggers for the project's workflows."""
         try:
             from syntara.workflows.exceptions import ScheduledTriggerSyncError  # noqa: PLC0415
-            from syntara.workflows.models.workflow import Workflow  # noqa: PLC0415
             from syntara.workflows.services.scheduled_trigger_service import ScheduledTriggerService  # noqa: PLC0415
 
-            result = await self.session.exec(select(Workflow.id).where(Workflow.project_id == project_id))
-            workflow_ids = list(result.all())
             if workflow_ids:
                 trigger_svc = ScheduledTriggerService()
                 for wf_id in workflow_ids:
@@ -457,15 +471,12 @@ class ProjectService(BaseService):
                 exc_info=True,
             )
 
-    async def _cleanup_file_storage(self, project_id: UUID) -> None:
+    async def _cleanup_file_storage(self, project_id: UUID, files: Sequence[Any]) -> None:
         """Best-effort cleanup of files from object storage."""
         try:
             from syntara.files.exceptions import FileError, FileStorageUnavailableError  # noqa: PLC0415
             from syntara.files.file_manager import FileManager  # noqa: PLC0415
-            from syntara.files.models.file_metadata import FileMetadata  # noqa: PLC0415
 
-            result = await self.session.exec(select(FileMetadata).where(FileMetadata.project_id == project_id))
-            files = list(result.all())
             if files:
                 fm = FileManager()
                 retriever = fm.get_retriever()
