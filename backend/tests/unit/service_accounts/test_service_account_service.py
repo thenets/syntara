@@ -28,6 +28,10 @@ def mock_session() -> AsyncMock:
     session.commit = AsyncMock()
     session.rollback = AsyncMock()
     session.refresh = AsyncMock()
+    # Default: name-conflict lookups find nothing.
+    exec_result = MagicMock()
+    exec_result.first.return_value = None
+    session.exec = AsyncMock(return_value=exec_result)
     return session
 
 
@@ -122,9 +126,11 @@ class TestUpdateServiceAccount:
         self, service: ServiceAccountService, mock_session: AsyncMock, mock_user: MagicMock
     ) -> None:
         mock_sa = MagicMock(spec=ServiceAccount)
+        mock_sa.project_id = uuid4()
         mock_sa.update_by_user = MagicMock()
         mock_result = MagicMock()
         mock_result.one_or_none.return_value = mock_sa
+        mock_result.first.return_value = None
         mock_session.exec.return_value = mock_result
 
         await service.update_service_account(uuid4(), name="Updated Name")
@@ -164,6 +170,68 @@ class TestUpdateServiceAccount:
 
         with pytest.raises(ServiceAccountNotFoundError):
             await service.update_service_account(uuid4(), name="test")
+
+
+@pytest.mark.asyncio
+async def test_create_rejects_name_taken_in_project(service: ServiceAccountService, mock_session: AsyncMock) -> None:
+    """Creating a second account with a name already used in the project is a conflict."""
+    project_id = uuid4()
+    mock_result = MagicMock()
+    mock_result.first.return_value = uuid4()
+    mock_session.exec.return_value = mock_result
+
+    with pytest.raises(ServiceAccountNameConflictError, match="already exists in this project"):
+        await service.create_service_account(name="ci-bot", project_id=project_id)
+    mock_session.add.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_update_rejects_rename_to_taken_name(service: ServiceAccountService, mock_session: AsyncMock) -> None:
+    """Renaming to a name already used by another account in the same project is a conflict."""
+    sa_id = uuid4()
+    project_id = uuid4()
+    mock_sa = MagicMock(spec=ServiceAccount)
+    mock_sa.id = sa_id
+    mock_sa.project_id = project_id
+    mock_sa.update_by_user = MagicMock()
+
+    get_result = MagicMock()
+    get_result.one_or_none.return_value = mock_sa
+    conflict_result = MagicMock()
+    conflict_result.first.return_value = uuid4()
+    mock_session.exec.side_effect = [get_result, conflict_result]
+
+    with pytest.raises(ServiceAccountNameConflictError, match="already exists in this project"):
+        await service.update_service_account(sa_id, name="taken-name")
+
+    # The lookup is scoped to the project and skips the account being renamed.
+    stmt = mock_session.exec.call_args_list[1][0][0]
+    stmt_sql = str(stmt)
+    assert "service_accounts.name" in stmt_sql
+    assert "service_accounts.project_id" in stmt_sql
+    assert "!=" in stmt_sql
+
+
+@pytest.mark.asyncio
+async def test_update_rename_succeeds_when_name_free(service: ServiceAccountService, mock_session: AsyncMock) -> None:
+    """Renaming works when no other account in the project uses the new name."""
+    sa_id = uuid4()
+    mock_sa = MagicMock(spec=ServiceAccount)
+    mock_sa.id = sa_id
+    mock_sa.project_id = uuid4()
+    mock_sa.update_by_user = MagicMock()
+
+    get_result = MagicMock()
+    get_result.one_or_none.return_value = mock_sa
+    free_result = MagicMock()
+    free_result.first.return_value = None
+    mock_session.exec.side_effect = [get_result, free_result]
+
+    result = await service.update_service_account(sa_id, name="new-name")
+
+    assert mock_sa.name == "new-name"
+    assert result is mock_sa
+    mock_session.commit.assert_called_once()
 
 
 class TestDeleteServiceAccount:
