@@ -727,9 +727,6 @@ async def fetch_job_status(
         raise error_class(msg, job_id=job_id) from e
 
 
-MAX_CONSECUTIVE_POLL_ERRORS = 5
-
-
 async def poll_until_complete(
     client: httpx.AsyncClient,
     settings: Settings,
@@ -747,10 +744,10 @@ async def poll_until_complete(
     """Poll job status until completion.
 
     Transient poll errors (429, 500, 502, 503, 504, connection, timeout) are
-    absorbed and retried on the next poll cycle. If transient errors occur
-    MAX_CONSECUTIVE_POLL_ERRORS times in a row without a single successful
-    poll, the activity fails early with a "launched but lost contact" message
-    rather than holding the Temporal worker slot until the full timeout.
+    absorbed and retried on the next poll cycle for as long as the configured
+    timeout allows, so a brief AAP controller outage does not fail a job that
+    may have completed successfully. The timeout check at the top of the loop
+    is the budget for transient errors.
 
     If the timeout expires while poll errors are occurring, the error
     message distinguishes "job timed out" from "launched but lost contact".
@@ -805,7 +802,9 @@ async def poll_until_complete(
         # Check for cancellation (Temporal best practice)
         await handle_cancellation(client, job_id, auth_headers, auth_param, base_url, job_type)
 
-        # Poll job status — transient errors are retried on next cycle
+        # Poll job status — transient errors are retried on next cycle until
+        # the configured timeout expires; a brief controller outage must not
+        # fail a job that may have completed successfully.
         try:
             job_data = await fetch_job_status(client, status_url, auth_headers, auth_param, job_id, error_class)
         except _TransientPollError as e:
@@ -817,16 +816,7 @@ async def poll_until_complete(
                 job_id=job_id,
                 error=str(e),
                 consecutive_errors=consecutive_poll_errors,
-                max_consecutive_errors=MAX_CONSECUTIVE_POLL_ERRORS,
             )
-            if consecutive_poll_errors >= MAX_CONSECUTIVE_POLL_ERRORS:
-                msg = (
-                    f"AAP job {job_id} launched successfully but unable to determine completion "
-                    f"status — polling failed {consecutive_poll_errors} consecutive times. "
-                    f"Check the job directly in AAP Controller. "
-                    f"Last error: {last_poll_error}"
-                )
-                raise error_class(msg, job_id=job_id) from e
             activity.heartbeat({HEARTBEAT_STOP_MONITOR: True, HEARTBEAT_PARTIAL_OUTPUT_KEY: partial_output})
             await asyncio.sleep(poll_interval)
             continue

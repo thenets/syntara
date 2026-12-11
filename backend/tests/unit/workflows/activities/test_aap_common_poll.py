@@ -10,7 +10,6 @@ import pytest
 from pydantic import SecretStr
 
 from syntara.workflow_runtime.engines.temporal.activities.aap_common import (
-    MAX_CONSECUTIVE_POLL_ERRORS,
     AAPActivityExecutionError,
     _is_transient_poll_error,
     _TransientPollError,
@@ -436,18 +435,99 @@ class TestPollUntilCompleteHeartbeat:
     @pytest.mark.asyncio
     @patch("temporalio.activity.is_cancelled", return_value=False)
     @patch("temporalio.activity.heartbeat")
-    async def test_consecutive_poll_errors_triggers_early_failure(
+    async def test_persistent_poll_errors_retried_until_configured_timeout(
         self,
         mock_heartbeat: MagicMock,
         mock_is_cancelled: object,
         override_settings: Callable[..., AbstractContextManager[object]],
     ) -> None:
-        """Test that MAX_CONSECUTIVE_POLL_ERRORS consecutive failures triggers early exit."""
+        """Test that persistent transient poll errors are retried until the configured timeout expires."""
         transient_500 = httpx.HTTPStatusError(
             "500 Internal Server Error",
             request=httpx.Request("GET", "http://test"),
             response=httpx.Response(500),
         )
+
+        start_time = 1000.0
+        time_counter = {"value": start_time}
+
+        def mock_time() -> float:
+            current = time_counter["value"]
+            time_counter["value"] += 1.0
+            return current
+
+        with (
+            override_settings(
+                aap_base_url="https://aap.example.com",
+                aap_poll_interval_seconds=0.01,
+                aap_timeout_seconds=30,
+                aap_token=SecretStr("tok"),
+                aap_username=None,
+                aap_password=None,
+            ),
+            patch("httpx.AsyncClient.get", new_callable=AsyncMock) as mock_get,
+            patch("time.time", side_effect=mock_time),
+        ):
+            # Every poll fails transiently. The mock clock advances 1s per
+            # loop iteration, so with timeout_seconds=10 the effective
+            # timeout (9s) expires after 9 failed polls well beyond any
+            # early-exit error budget.
+            mock_get.side_effect = transient_500
+
+            from syntara.core.config.base import get_settings
+
+            settings = get_settings()
+
+            with pytest.raises(AAPActivityExecutionError, match="polling failed repeatedly until timeout"):
+                await poll_until_complete(
+                    client=httpx.AsyncClient(),
+                    settings=settings,
+                    job_id=42,
+                    auth_headers={"Authorization": "Bearer tok"},
+                    basic_auth=None,
+                    base_url="https://aap.example.com",
+                    timeout_seconds=10,
+                    start_time=start_time,
+                    job_type="jobs",
+                    terminal_statuses={"successful", "failed", "error", "canceled"},
+                    error_class=AAPActivityExecutionError,
+                    partial_output={"job_id": 42, "job_url": "https://aap.example.com/jobs/42"},
+                )
+
+        assert mock_get.call_count == 9
+
+    @pytest.mark.asyncio
+    @patch("temporalio.activity.is_cancelled", return_value=False)
+    @patch("temporalio.activity.heartbeat")
+    async def test_long_transient_error_burst_recovers_within_timeout(
+        self,
+        mock_heartbeat: MagicMock,
+        mock_is_cancelled: object,
+        override_settings: Callable[..., AbstractContextManager[object]],
+    ) -> None:
+        """Test that a burst of consecutive transient errors is absorbed when inside the timeout window."""
+        transient_503 = httpx.HTTPStatusError(
+            "503 Service Unavailable",
+            request=httpx.Request("GET", "http://test"),
+            response=httpx.Response(503),
+        )
+        successful_response = httpx.Response(
+            200,
+            request=httpx.Request("GET", "http://test"),
+            json={
+                "id": 42,
+                "status": "successful",
+                "artifacts": {},
+                "created": "",
+                "started": "",
+                "finished": "",
+            },
+        )
+
+        # A brief controller outage: 10 consecutive failed polls, then the
+        # controller recovers — all well within the configured timeout.
+        error_burst = 10
+        responses: list[Any] = [transient_503] * error_burst + [successful_response]
 
         start_time = 1000.0
         time_counter = {"value": start_time}
@@ -469,41 +549,40 @@ class TestPollUntilCompleteHeartbeat:
             patch("httpx.AsyncClient.get", new_callable=AsyncMock) as mock_get,
             patch("time.time", side_effect=mock_time),
         ):
-            mock_get.side_effect = [transient_500] * (MAX_CONSECUTIVE_POLL_ERRORS + 1)
+            mock_get.side_effect = responses
 
             from syntara.core.config.base import get_settings
 
             settings = get_settings()
-            client = httpx.AsyncClient()
 
-            with pytest.raises(AAPActivityExecutionError, match="launched successfully but unable to determine"):
-                await poll_until_complete(
-                    client=client,
-                    settings=settings,
-                    job_id=42,
-                    auth_headers={"Authorization": "Bearer tok"},
-                    basic_auth=None,
-                    base_url="https://aap.example.com",
-                    timeout_seconds=3600,
-                    start_time=start_time,
-                    job_type="jobs",
-                    terminal_statuses={"successful", "failed", "error", "canceled"},
-                    error_class=AAPActivityExecutionError,
-                    partial_output={"job_id": 42, "job_url": "https://aap.example.com/jobs/42"},
-                )
+            result = await poll_until_complete(
+                client=httpx.AsyncClient(),
+                settings=settings,
+                job_id=42,
+                auth_headers={"Authorization": "Bearer tok"},
+                basic_auth=None,
+                base_url="https://aap.example.com",
+                timeout_seconds=3600,
+                start_time=start_time,
+                job_type="jobs",
+                terminal_statuses={"successful", "failed", "error", "canceled"},
+                error_class=AAPActivityExecutionError,
+                partial_output={"job_id": 42, "job_url": "https://aap.example.com/jobs/42"},
+            )
 
-        assert mock_get.call_count == MAX_CONSECUTIVE_POLL_ERRORS
+        assert result["status"] == "successful"
+        assert mock_get.call_count == len(responses)
 
     @pytest.mark.asyncio
     @patch("temporalio.activity.is_cancelled", return_value=False)
     @patch("temporalio.activity.heartbeat")
-    async def test_successful_poll_resets_consecutive_error_counter(
+    async def test_error_bursts_separated_by_successful_polls_recovers(
         self,
         mock_heartbeat: MagicMock,
         mock_is_cancelled: object,
         override_settings: Callable[..., AbstractContextManager[object]],
     ) -> None:
-        """Test that a successful poll resets the consecutive error counter."""
+        """Test that bursts of transient errors separated by successful polls keep polling to completion."""
         transient_500 = httpx.HTTPStatusError(
             "500 Internal Server Error",
             request=httpx.Request("GET", "http://test"),
@@ -527,11 +606,11 @@ class TestPollUntilCompleteHeartbeat:
             },
         )
 
-        # Sequence: (N-1) errors → success → (N-1) errors → success
-        # Should NOT trigger the cap because a success resets the counter.
-        near_cap = MAX_CONSECUTIVE_POLL_ERRORS - 1
+        # Sequence: burst of errors → successful poll → burst of errors → success.
+        # Each burst alone would outlast any early-exit error budget.
+        burst = 7
         responses: list[Any] = (
-            [transient_500] * near_cap + [running_response] + [transient_500] * near_cap + [successful_response]
+            [transient_500] * burst + [running_response] + [transient_500] * burst + [successful_response]
         )
 
         start_time = 1000.0
