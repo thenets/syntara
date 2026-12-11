@@ -9,7 +9,8 @@
 Validation is a chain of checks:
 
 1. **State guard** — source execution must be ``FAILED`` or
-   ``COMPLETED_WITH_ERRORS``.
+   ``COMPLETED_WITH_ERRORS``, and must not be a test run (test executions
+   are never retryable, matching the full-retry path).
 2. **Failure-point eligibility** — every selected id must match a ``failed``
    ``ActivityExecution`` of the source execution *or* a sanitized replacement
    for one, *and* a node in the retained workflow version that ran.
@@ -83,7 +84,7 @@ from sqlmodel import select
 from syntara.workflow_core.utils.credential_scrubber import REDACTED
 from syntara.workflows.exceptions import ExecutionNotFoundError
 from syntara.workflows.models.activity_execution import ActivityExecution, ActivityStatus
-from syntara.workflows.models.execution import Execution, ExecutionStatus
+from syntara.workflows.models.execution import Execution, ExecutionMode, ExecutionStatus
 from syntara.workflows.models.workflow_version import WorkflowVersion
 from syntara.workflows.utils.loop_iteration_names import (
     LOOP_ITERATION_SEP,
@@ -194,6 +195,11 @@ def _step_counts(
 
 def _state_reason(source: Execution) -> str | None:
     """Rejection reason when the source state cannot retry, else None."""
+    if source.mode == ExecutionMode.TEST:
+        # Test runs are one-shot sandboxes: retrying one would replay it as a
+        # real run. Rejected before the status check so the reason matches what
+        # the full-retry path reports for the same execution.
+        return "test executions cannot be retried"
     if source.status not in RETRYABLE_FROM_FAILURE_STATUSES:
         return (
             f"execution is in {source.status.value} state; "
