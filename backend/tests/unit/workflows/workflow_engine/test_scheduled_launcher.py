@@ -8,8 +8,9 @@ Covers:
 """
 
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from temporalio.exceptions import ApplicationError
@@ -79,6 +80,8 @@ class TestExecutionMetadata:
             mock_get_settings.return_value.max_concurrent_workflows = 0
 
             mock_session = AsyncMock()
+            # No active scheduled execution for this trigger (overlap check)
+            mock_session.scalar.return_value = 0
             launcher._session_factory = MagicMock()
             launcher._session_factory.return_value.__aenter__ = AsyncMock(return_value=mock_session)
             launcher._session_factory.return_value.__aexit__ = AsyncMock(return_value=False)
@@ -270,6 +273,8 @@ class TestSetupActivityNoTemporalStart:
             mock_get_settings.return_value.max_concurrent_workflows = 0
 
             mock_session = AsyncMock()
+            # No active scheduled execution for this trigger (overlap check)
+            mock_session.scalar.return_value = 0
             launcher._session_factory = MagicMock()
             launcher._session_factory.return_value.__aenter__ = AsyncMock(return_value=mock_session)
             launcher._session_factory.return_value.__aexit__ = AsyncMock(return_value=False)
@@ -321,6 +326,8 @@ class TestSetupActivityNoTemporalStart:
             mock_get_settings.return_value.max_concurrent_workflows = 0
 
             mock_session = AsyncMock()
+            # No active scheduled execution for this trigger (overlap check)
+            mock_session.scalar.return_value = 0
             launcher._session_factory = MagicMock()
             launcher._session_factory.return_value.__aenter__ = AsyncMock(return_value=mock_session)
             launcher._session_factory.return_value.__aexit__ = AsyncMock(return_value=False)
@@ -376,6 +383,8 @@ class TestScheduledLauncherConcurrencyLimit:
             mock_get_settings.return_value.max_concurrent_workflows = 5
 
             mock_session = AsyncMock()
+            # No active scheduled execution for this trigger (overlap check)
+            mock_session.scalar.return_value = 0
             launcher._session_factory = MagicMock()
             launcher._session_factory.return_value.__aenter__ = AsyncMock(return_value=mock_session)
             launcher._session_factory.return_value.__aexit__ = AsyncMock(return_value=False)
@@ -426,6 +435,8 @@ class TestScheduledLauncherConcurrencyLimit:
             mock_get_settings.return_value.max_concurrent_workflows = 5
 
             mock_session = AsyncMock()
+            # No active scheduled execution for this trigger (overlap check)
+            mock_session.scalar.return_value = 0
             launcher._session_factory = MagicMock()
             launcher._session_factory.return_value.__aenter__ = AsyncMock(return_value=mock_session)
             launcher._session_factory.return_value.__aexit__ = AsyncMock(return_value=False)
@@ -435,6 +446,193 @@ class TestScheduledLauncherConcurrencyLimit:
         mock_count.assert_awaited_once_with(mock_session)
         mock_session.add.assert_called_once()
         assert "execution_id" in result
+
+
+class TestSkipOverlapGuard:
+    """The skip overlap policy must also be enforced from execution records.
+
+    Temporal's schedule overlap policy only tracks runs started by the
+    current schedule. A run still in flight when the schedule is deleted and
+    recreated (unpublish + republish) is invisible to the new schedule, so
+    the launcher itself must skip fires while a scheduled execution for the
+    same trigger is still active.
+    """
+
+    @staticmethod
+    def _make_workflow_and_version(
+        workflow_id: UUID,
+        workflow_def: dict[str, Any],
+    ) -> tuple[MagicMock, MagicMock]:
+        """Build mock workflow and published version carrying the definition."""
+        mock_workflow = MagicMock()
+        mock_workflow.id = workflow_id
+        mock_workflow.name = "test-workflow"
+        mock_workflow.project_id = uuid4()
+        mock_workflow.created_by = uuid4()
+        mock_version = MagicMock()
+        mock_version.id = uuid4()
+        mock_version.version = 1
+        mock_version.workflow_definition = workflow_def
+        return mock_workflow, mock_version
+
+    @staticmethod
+    def _make_workflow_def(missed_schedule_policy: str | None) -> dict[str, Any]:
+        """Build a workflow definition with a scheduled trigger node."""
+        parameters: dict[str, Any] = {
+            "schedule_type": "interval",
+            "interval": "R/2024-01-01T10:00:00Z/P1D",
+        }
+        if missed_schedule_policy is not None:
+            parameters["missed_schedule_policy"] = missed_schedule_policy
+        return {
+            "schema_version": "2.1.0",
+            "triggers": [
+                {
+                    "id": "trigger_1",
+                    "type": "scheduled_trigger",
+                    "parameters": parameters,
+                }
+            ],
+            "nodes": [],
+            "edges": [],
+        }
+
+    @staticmethod
+    def _bind_session(launcher: ScheduledExecutionLauncher, active_count: int) -> AsyncMock:
+        """Bind a mock session whose overlap query reports *active_count* rows."""
+        mock_session = AsyncMock()
+        mock_session.scalar.return_value = active_count
+        launcher._session_factory = MagicMock()
+        launcher._session_factory.return_value.__aenter__ = AsyncMock(return_value=mock_session)
+        launcher._session_factory.return_value.__aexit__ = AsyncMock(return_value=False)
+        return mock_session
+
+    def _patch_environment(
+        self,
+        launcher: ScheduledExecutionLauncher,
+        workflow_id: UUID,
+        workflow_def: dict[str, Any],
+    ) -> MagicMock:
+        """Patch settings/lookups around _create_execution for a plain unit run."""
+        mock_workflow, mock_version = self._make_workflow_and_version(workflow_id, workflow_def)
+        mock_get_settings = patch("syntara.workflow_runtime.engines.temporal.scheduled_launcher.get_settings").start()
+        mock_get_settings.return_value.service_identity = "backend.ao.svc"
+        mock_get_settings.return_value.max_concurrent_workflows = 0
+        patch.object(launcher, "_load_published_workflow", return_value=(mock_workflow, mock_version)).start()
+        patch(
+            "syntara.workflow_runtime.engines.temporal.scheduled_launcher.resolve_user_display_name",
+            return_value="Author Name",
+        ).start()
+        return mock_get_settings
+
+    async def test_skip_policy_suppresses_fire_while_run_in_flight(self) -> None:
+        """With 'skip' policy and an active execution for the trigger, no new execution is created."""
+        launcher = _make_launcher()
+        workflow_id = uuid4()
+        scheduled_at = datetime(2024, 1, 1, 9, 0, 0, tzinfo=UTC)
+        triggered_at = datetime(2024, 1, 1, 9, 0, 3, tzinfo=UTC)
+
+        try:
+            self._patch_environment(launcher, workflow_id, self._make_workflow_def("skip"))
+            mock_session = self._bind_session(launcher, active_count=1)
+
+            with pytest.raises(ApplicationError, match="skipped") as exc_info:
+                await launcher._create_execution(workflow_id, "trigger_1", scheduled_at, triggered_at)
+        finally:
+            patch.stopall()
+
+        assert exc_info.value.non_retryable is True
+        assert exc_info.value.type == "ScheduledExecutionSkipped"
+        mock_session.add.assert_not_called()
+
+    async def test_skip_policy_starts_when_previous_run_finished(self) -> None:
+        """With 'skip' policy and no active execution for the trigger, the fire starts normally."""
+        launcher = _make_launcher()
+        workflow_id = uuid4()
+        scheduled_at = datetime(2024, 1, 1, 9, 0, 0, tzinfo=UTC)
+        triggered_at = datetime(2024, 1, 1, 9, 0, 3, tzinfo=UTC)
+
+        try:
+            self._patch_environment(launcher, workflow_id, self._make_workflow_def("skip"))
+            mock_session = self._bind_session(launcher, active_count=0)
+
+            result = await launcher._create_execution(workflow_id, "trigger_1", scheduled_at, triggered_at)
+        finally:
+            patch.stopall()
+
+        mock_session.add.assert_called_once()
+        assert "execution_id" in result
+
+    @pytest.mark.parametrize("policy", ["buffer_one", "buffer_all", "allow_all", "cancel_other"])
+    async def test_other_policies_start_normally_while_run_in_flight(self, policy: str) -> None:
+        """Policies other than 'skip' keep starting even when a previous run is still active."""
+        launcher = _make_launcher()
+        workflow_id = uuid4()
+        scheduled_at = datetime(2024, 1, 1, 9, 0, 0, tzinfo=UTC)
+        triggered_at = datetime(2024, 1, 1, 9, 0, 3, tzinfo=UTC)
+
+        try:
+            self._patch_environment(launcher, workflow_id, self._make_workflow_def(policy))
+            mock_session = self._bind_session(launcher, active_count=1)
+
+            result = await launcher._create_execution(workflow_id, "trigger_1", scheduled_at, triggered_at)
+        finally:
+            patch.stopall()
+
+        mock_session.add.assert_called_once()
+        assert "execution_id" in result
+
+    async def test_default_policy_is_skip(self) -> None:
+        """A trigger without an explicit policy defaults to skip and suppresses the fire."""
+        launcher = _make_launcher()
+        workflow_id = uuid4()
+        scheduled_at = datetime(2024, 1, 1, 9, 0, 0, tzinfo=UTC)
+        triggered_at = datetime(2024, 1, 1, 9, 0, 3, tzinfo=UTC)
+
+        try:
+            self._patch_environment(launcher, workflow_id, self._make_workflow_def(None))
+            mock_session = self._bind_session(launcher, active_count=1)
+
+            with pytest.raises(ApplicationError, match="skipped"):
+                await launcher._create_execution(workflow_id, "trigger_1", scheduled_at, triggered_at)
+        finally:
+            patch.stopall()
+
+        mock_session.add.assert_not_called()
+
+    async def test_skipped_fire_records_no_error_metric(self) -> None:
+        """A suppressed fire is an expected outcome, not a trigger failure — no error metric."""
+        launcher = _make_launcher()
+        workflow_id_str = str(uuid4())
+        scheduled_at = datetime(2024, 1, 1, 9, 0, 0, tzinfo=UTC)
+        triggered_at = scheduled_at + timedelta(seconds=2)
+
+        mock_info = _make_mock_activity_info(scheduled_at, triggered_at)
+        mock_recorder = MagicMock()
+
+        with (
+            patch("syntara.workflow_runtime.engines.temporal.scheduled_launcher.activity") as mock_activity,
+            patch(
+                "syntara.workflow_runtime.engines.temporal.scheduled_launcher.get_metrics_recorder",
+                return_value=mock_recorder,
+            ),
+            patch.object(
+                launcher,
+                "_create_execution",
+                new_callable=AsyncMock,
+                side_effect=ApplicationError(
+                    "Scheduled execution skipped",
+                    type="ScheduledExecutionSkipped",
+                    non_retryable=True,
+                ),
+            ),
+        ):
+            mock_activity.info.return_value = mock_info
+
+            with pytest.raises(ApplicationError, match="skipped"):
+                await launcher.run(workflow_id_str, "trigger_1")
+
+        mock_recorder.record.assert_not_called()
 
 
 class TestLauncherWorkflow:

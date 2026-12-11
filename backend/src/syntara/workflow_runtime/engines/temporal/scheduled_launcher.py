@@ -19,7 +19,7 @@ from temporalio.workflow import ParentClosePolicy
 
 with workflow.unsafe.imports_passed_through():
     import structlog
-    from sqlmodel import select
+    from sqlmodel import col, func, select
     from sqlmodel.ext.asyncio.session import AsyncSession
     from temporalio.exceptions import ApplicationError
 
@@ -27,11 +27,11 @@ with workflow.unsafe.imports_passed_through():
     from syntara.core.models.principal import service_principal_id
     from syntara.metrics.dependencies import get_metrics_recorder
     from syntara.metrics.types import MetricType
-    from syntara.workflow_core.models import ActivityName
+    from syntara.workflow_core.models import ActivityName, MissedSchedulePolicy
     from syntara.workflow_runtime.engines.temporal.schedule_parser import build_schedule_id
     from syntara.workflow_runtime.utils.workflow_metadata import build_workflow_metadata, resolve_user_display_name
     from syntara.workflows.exceptions import WorkflowNotPublishedError
-    from syntara.workflows.models.execution import Execution, ExecutionStatus
+    from syntara.workflows.models.execution import TERMINAL_EXECUTION_STATUSES, Execution, ExecutionStatus
     from syntara.workflows.models.workflow import Workflow
     from syntara.workflows.models.workflow_version import WorkflowVersion
 
@@ -41,6 +41,10 @@ with workflow.unsafe.imports_passed_through():
 # preparation, so 60 seconds provides ample headroom.
 _LAUNCHER_ACTIVITY_NAME = "setup_scheduled_execution"
 _LAUNCHER_ACTIVITY_TIMEOUT_SECONDS = 60
+
+# Error type used when a scheduled fire is suppressed because the trigger's
+# skip overlap policy finds a previous run still active.
+_SCHEDULED_EXECUTION_SKIPPED_TYPE = "ScheduledExecutionSkipped"
 
 
 @workflow.defn(name="scheduled_workflow_launcher")
@@ -191,6 +195,11 @@ class ScheduledExecutionLauncher:
 
             return result
         except Exception as exc:
+            if isinstance(exc, ApplicationError) and exc.type == _SCHEDULED_EXECUTION_SKIPPED_TYPE:
+                # A suppressed fire is the expected outcome of the trigger's
+                # skip overlap policy, not a trigger failure — don't count it
+                # as an error.
+                raise
             try:
                 recorder.record(
                     MetricType.SCHEDULED_TRIGGER_FIRES,
@@ -253,6 +262,31 @@ class ScheduledExecutionLauncher:
                     )
                     msg = f"Workflow concurrency limit reached: {active}/{limit} active workflows."
                     raise ApplicationError(msg, non_retryable=True)
+
+            # A Temporal schedule's overlap policy only knows about runs that
+            # the current schedule started. When the schedule is deleted and
+            # recreated (e.g. unpublish followed by republish), a run still in
+            # flight from the old schedule stays invisible to the new one, so
+            # the skip policy is enforced here as well: refuse to start while
+            # a scheduled execution for the same trigger is still active.
+            missed_policy = self._missed_schedule_policy(workflow_def, trigger_node_id)
+            if missed_policy == MissedSchedulePolicy.SKIP and await self._has_active_scheduled_execution(
+                session, wf_id, trigger_node_id
+            ):
+                logger.info(
+                    "Scheduled execution skipped: trigger run already in progress",
+                    workflow_id=str(workflow_id),
+                    trigger_node_id=trigger_node_id,
+                )
+                msg = (
+                    "Scheduled execution skipped: a previous scheduled run "
+                    f"of trigger '{trigger_node_id}' is still in progress"
+                )
+                raise ApplicationError(
+                    msg,
+                    type=_SCHEDULED_EXECUTION_SKIPPED_TYPE,
+                    non_retryable=True,
+                )
 
         # Phase 2: Prepare execution identity and metadata
         pre_generated_execution_id = str(uuid4())
@@ -326,6 +360,50 @@ class ScheduledExecutionLauncher:
             "task_queue": self._task_queue,
             "workflow_metadata": workflow_metadata,
         }
+
+    @staticmethod
+    def _missed_schedule_policy(workflow_def: dict[str, Any], trigger_node_id: str) -> MissedSchedulePolicy:
+        """Return the scheduled trigger's overlap policy.
+
+        Falls back to the default ("skip") when the trigger node or the
+        ``missed_schedule_policy`` field is missing or holds an unknown value.
+        """
+        policy = MissedSchedulePolicy.SKIP
+        for trigger in workflow_def.get("triggers", []):
+            if trigger.get("id") != trigger_node_id:
+                continue
+            raw = (trigger.get("parameters") or {}).get("missed_schedule_policy")
+            if raw:
+                try:
+                    policy = MissedSchedulePolicy(raw)
+                except ValueError:
+                    policy = MissedSchedulePolicy.SKIP
+            break
+        return policy
+
+    @staticmethod
+    async def _has_active_scheduled_execution(
+        session: AsyncSession,
+        workflow_id: UUID,
+        trigger_node_id: str,
+    ) -> bool:
+        """Whether a non-terminal scheduled execution exists for this trigger.
+
+        Runs started by a deleted schedule keep their execution record until
+        they finish, so this query sees in-flight runs that Temporal's
+        overlap policy cannot.
+        """
+        active = await session.scalar(
+            select(func.count())
+            .select_from(Execution)
+            .where(
+                Execution.workflow_id == workflow_id,
+                Execution.trigger_node_id == trigger_node_id,
+                Execution.trigger_type == ActivityName.SCHEDULED_TRIGGER.value,
+                col(Execution.status).not_in(TERMINAL_EXECUTION_STATUSES),
+            )
+        )
+        return bool(active)
 
     @staticmethod
     async def _load_published_workflow(
