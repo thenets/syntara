@@ -263,6 +263,11 @@ class OrchestratorWorkflow(WorkflowRetryMixin, WorkflowConvergeMixin, WorkflowAp
         self._active_ep_nodes: set[str] = set()
         self._converge_branch_nodes: dict[str, set[str]] = {}
         self._cof_failed_nodes: set[str] = set()
+        # Loops whose ``failed_nodes`` entry is a propagated body-failure mark
+        # (routing bookkeeping, not a real node failure) so ``_clear_loop_body``
+        # can drop the mark when the enclosing loop advances to the next
+        # iteration.
+        self._body_failure_marked_loops: set[str] = set()
         self._secret_values: set[str] = set()
         self._has_unhandled_failure: bool = False
         self._cancelled_node: str | None = None
@@ -720,6 +725,13 @@ class OrchestratorWorkflow(WorkflowRetryMixin, WorkflowConvergeMixin, WorkflowAp
 
         error_msg = f"Loop body node '{failed_node_id}' failed"
         self.failed_nodes[parent_loop_id] = error_msg
+        # The mark set is initialized in _initialize_state; create it lazily for
+        # instances whose bookkeeping was seeded by hand.
+        marked_loops = getattr(self, "_body_failure_marked_loops", None)
+        if marked_loops is None:
+            marked_loops = set()
+            self._body_failure_marked_loops = marked_loops
+        marked_loops.add(parent_loop_id)
 
         if self.resolver.has_namespace(parent_loop_id):
             ns = self.resolver.get_namespace(parent_loop_id)
@@ -1468,6 +1480,8 @@ class OrchestratorWorkflow(WorkflowRetryMixin, WorkflowConvergeMixin, WorkflowAp
 
         Collects iteration results for aggregation. Results remain in resolver
         for query access (sync service), and the last iteration's result persists.
+        Also drops propagated body-failure marks (routing bookkeeping, not real
+        node failures) so the next iteration of the enclosing loop starts clean.
 
         Args:
             loop_id: Loop node ID
@@ -1498,10 +1512,21 @@ class OrchestratorWorkflow(WorkflowRetryMixin, WorkflowConvergeMixin, WorkflowAp
         # Also reset loop_state / iteration_results for body nodes that are
         # themselves loops so nested loops re-initialize when the outer loop
         # advances to the next iteration.
+        marked_loops = getattr(self, "_body_failure_marked_loops", set())
         for node_id in loop_body_nodes:
             del self.loop_body_map[node_id]
             self.loop_state.pop(node_id, None)
             self.loop_iteration_results.pop(node_id, None)
+            if node_id in marked_loops:
+                # This failure entry is routing bookkeeping from a body failure
+                # in a previous iteration, not a real node failure: drop it so
+                # the re-initialized loop starts clean. Without this the dedup
+                # guard in _propagate_loop_body_failure swallows the next
+                # iteration's body failure and the loop's tail stops running.
+                marked_loops.discard(node_id)
+                self.failed_nodes.pop(node_id, None)
+                self._cof_failed_nodes.discard(node_id)
+                self.node_control_data.pop(node_id, None)
 
         workflow.logger.info(f"Cleared {len(loop_body_nodes)} loop body nodes from tracking for loop {loop_id}")
 
