@@ -783,6 +783,53 @@ def _configure_scheduled_service(mock_sched_cls: MagicMock, *, delete: object) -
     mock_sched_cls.return_value.delete_triggers_for_workflow = delete
 
 
+@pytest.mark.asyncio
+async def test_delete_workflow_counts_active_executions_under_row_lock(
+    mock_service: WorkflowService,
+) -> None:
+    """The workflow row is locked before the active-execution count on delete.
+
+    An execution starting at the same time either commits its execution
+    row before the count runs (the count sees it and the delete fails
+    with a conflict) or waits for the delete to finish, so the two can
+    never interleave.
+    """
+    workflow_id, mock_workflow = _deleted_workflow_mock()
+    events: list[str] = []
+
+    async def record_lock(_workflow_id: object) -> object:
+        events.append("lock")
+        return mock_workflow
+
+    async def record_count(*_args: object, **_kwargs: object) -> int:
+        events.append("count")
+        return 0
+
+    with (
+        patch.object(WorkflowService, "_workflow_is_published", new=AsyncMock(return_value=False)),
+        patch.object(
+            mock_service,
+            "_get_workflow_for_update",
+            new_callable=AsyncMock,
+            side_effect=record_lock,
+        ),
+        patch.object(mock_service.session, "scalar", new_callable=AsyncMock, side_effect=record_count),
+        patch.object(mock_service.session, "commit", new_callable=AsyncMock),
+        patch("syntara.workflows.services.workflow_service.AuditEventDispatcher"),
+        patch("syntara.workflows.services.workflow_service.WebhookTriggerService") as mock_wh_cls,
+        patch("syntara.workflows.services.workflow_service.ScheduledTriggerService") as mock_sched_cls,
+    ):
+        mock_wh_cls.return_value.delete_triggers_for_workflow = AsyncMock()
+        _configure_scheduled_service(mock_sched_cls, delete=AsyncMock())
+        await mock_service.delete_workflow(workflow_id)
+        await _finish_background_deletes()
+
+    await _cancel_background_deletes()
+    assert events[0] == "lock"
+    assert "count" in events
+    assert events.index("lock") < events.index("count")
+
+
 class TestScheduledTriggerSyncGracefulDegradation:
     """Unpublish and delete succeed even when scheduled trigger cleanup fails.
 
@@ -827,7 +874,7 @@ class TestScheduledTriggerSyncGracefulDegradation:
         workflow_id, mock_workflow = _deleted_workflow_mock()
 
         with (
-            patch.object(mock_service, "get_workflow_by_id", new_callable=AsyncMock, return_value=mock_workflow),
+            patch.object(mock_service, "_get_workflow_for_update", new_callable=AsyncMock, return_value=mock_workflow),
             patch.object(mock_service.session, "scalar", new_callable=AsyncMock, return_value=0),
             patch.object(mock_service.session, "commit", new_callable=AsyncMock),
             patch("syntara.workflows.services.workflow_service.AuditEventDispatcher"),
@@ -924,7 +971,7 @@ class TestScheduledTriggerSyncGracefulDegradation:
             raise AssertionError
 
         with (
-            patch.object(mock_service, "get_workflow_by_id", new_callable=AsyncMock, return_value=mock_workflow),
+            patch.object(mock_service, "_get_workflow_for_update", new_callable=AsyncMock, return_value=mock_workflow),
             patch.object(mock_service.session, "scalar", new_callable=AsyncMock, return_value=0),
             patch.object(mock_service.session, "commit", new_callable=AsyncMock) as mock_commit,
             patch("syntara.workflows.services.workflow_service.AuditEventDispatcher"),
@@ -1129,7 +1176,7 @@ class TestScheduledTriggerSyncGracefulDegradation:
         workflow_id, mock_workflow = _deleted_workflow_mock()
 
         with (
-            patch.object(mock_service, "get_workflow_by_id", new_callable=AsyncMock, return_value=mock_workflow),
+            patch.object(mock_service, "_get_workflow_for_update", new_callable=AsyncMock, return_value=mock_workflow),
             patch.object(mock_service.session, "scalar", new_callable=AsyncMock, return_value=0),
             patch.object(mock_service.session, "commit", new_callable=AsyncMock, side_effect=RuntimeError("db down")),
             patch("syntara.workflows.services.workflow_service.AuditEventDispatcher"),
