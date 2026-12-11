@@ -1,4 +1,4 @@
-"""Helpers for aggregating tool usage from agent message history."""
+"""Helpers for aggregating tool usage from executed tool-call trace steps."""
 
 from __future__ import annotations
 
@@ -6,27 +6,29 @@ from collections import Counter
 from typing import Any
 
 
-def aggregate_used_tools(messages: list[Any] | None) -> list[dict[str, Any]]:
-    """Build ``[{name, count}, ...]`` from AIMessage tool_calls in message history.
+def aggregate_used_tools(steps: list[Any] | None) -> list[dict[str, Any]]:
+    """Build ``[{name, count}, ...]`` from executed tool_call steps in an agent trace.
 
     Args:
-        messages: LangGraph / LangChain message list (may be None/empty).
+        steps: Agent trace steps (may be None/empty). Only steps of type
+            ``tool_call`` are counted — these are recorded when a tool actually
+            starts executing, so requested-but-never-run tool calls (invalid or
+            not-selected names) are excluded and repeated executions are counted.
 
     Returns:
-        Sorted list of tool name → usage count entries. Empty when no tool calls.
+        Sorted list of tool name → execution count entries. Empty when no tool
+        executions were recorded.
 
     """
-    if not messages:
+    if not steps:
         return []
 
     counts: Counter[str] = Counter()
-    for message in messages:
-        tool_calls = getattr(message, "tool_calls", None)
-        if not tool_calls:
+    for step in steps:
+        if not isinstance(step, dict) or step.get("type") != "tool_call":
             continue
-        for call in tool_calls:
-            name = call.get("name") if isinstance(call, dict) else getattr(call, "name", None)
-            if isinstance(name, str) and name:
-                counts[name] += 1
+        name = step.get("tool_name")
+        if isinstance(name, str) and name:
+            counts[name] += 1
 
     return [{"name": name, "count": count} for name, count in sorted(counts.items())]
