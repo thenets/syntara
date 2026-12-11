@@ -548,6 +548,46 @@ class TestAAPJobTemplateErrorHandling:
             with pytest.raises(ApplicationError, match="Failed to launch"):
                 await execute_aap_job_template_activity(activity_config, None)
 
+    @pytest.mark.parametrize("status_code", [429, 502, 503, 504])
+    @pytest.mark.asyncio
+    async def test_launch_transient_status_error_is_non_retryable(
+        self,
+        override_settings: Callable[..., AbstractContextManager[object]],
+        aap_settings_overrides: dict[str, object],
+        status_code: int,
+    ) -> None:
+        """Transient launch status errors must surface as non-retryable.
+
+        The launch POST is not idempotent: if Temporal re-runs the activity
+        after a gateway-class failure, the request may already have created a
+        job upstream and the retry would start a duplicate. The node must fail
+        once and let the operator resolve the ambiguous outcome.
+        """
+        with (
+            override_settings(**aap_settings_overrides),
+            patch(
+                "httpx.AsyncClient.post",
+                new_callable=AsyncMock,
+                side_effect=httpx.HTTPStatusError(
+                    f"{status_code} Error",
+                    request=MagicMock(),
+                    response=create_http_response(status_code, text="Transient upstream error"),
+                ),
+            ) as mock_post,
+        ):
+            activity_config = build_activity_config(job_template_id=42)
+
+            with pytest.raises(ApplicationError, match="Failed to launch") as exc_info:
+                await execute_aap_job_template_activity(activity_config, None)
+
+        assert exc_info.value.type == "AAPJobExecutionError"
+        # A retryable classification would make Temporal re-run the whole
+        # activity and re-issue the non-idempotent launch POST.
+        assert exc_info.value.non_retryable is True
+        # Exactly one launch POST was issued by this attempt.
+        assert mock_post.call_count == 1
+        assert "/job_templates/42/launch/" in str(mock_post.call_args.args[0])
+
     @pytest.mark.asyncio
     async def test_network_connection_error(
         self,
