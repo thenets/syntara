@@ -238,7 +238,17 @@ class ServiceAccountService(UserReferenceResolverMixin, BaseService):
             )
         )
 
-        await self.session.delete(service_account)
+        # Bulk delete with a row-count check: a concurrent delete that removed
+        # the row first turns into a not-found error here instead of a second
+        # successful delete.
+        delete_result = await self.session.exec(
+            sa_delete(ServiceAccount).where(
+                col(ServiceAccount.id) == service_account_id,
+            )
+        )
+        if delete_result.rowcount == 0:
+            msg = f"Service account {service_account_id} not found"
+            raise ServiceAccountNotFoundError(msg)
         await self.session.commit()
 
         logger.info("Service account deleted", service_account_id=str(service_account_id), name=sa_name)

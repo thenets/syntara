@@ -5,7 +5,8 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import structlog
-from sqlmodel import func, select
+from sqlalchemy import delete as sa_delete
+from sqlmodel import col, func, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from syntara.auth.passwords import hash_password
@@ -246,10 +247,20 @@ class ServiceAccountCredentialService(UserReferenceResolverMixin, BaseService):
             ServiceAccountCredentialNotFoundError: If not found or not owned by the given SA.
 
         """
-        credential = await self.get_credential(credential_id, service_account_id=service_account_id)
+        await self.get_credential(credential_id, service_account_id=service_account_id)
 
-        await self.session.delete(credential)
-        await self.session.flush()
+        # Bulk delete scoped to the owning service account, with a row-count
+        # check: a concurrent delete that removed the row first turns into a
+        # not-found error here instead of a second successful delete.
+        delete_result = await self.session.exec(
+            sa_delete(ServiceAccountCredential).where(
+                col(ServiceAccountCredential.id) == credential_id,
+                col(ServiceAccountCredential.service_account_id) == service_account_id,
+            )
+        )
+        if delete_result.rowcount == 0:
+            msg = f"Credential {credential_id} not found"
+            raise ServiceAccountCredentialNotFoundError(msg)
         await self.session.commit()
 
         logger.info("Service account credential deleted", credential_id=str(credential_id))

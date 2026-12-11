@@ -5,7 +5,8 @@ from typing import Any
 from uuid import UUID
 
 import structlog
-from sqlmodel import select
+from sqlalchemy import delete as sa_delete
+from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from syntara.audit.dispatcher import AuditEventDispatcher
@@ -481,6 +482,14 @@ class PolicyService(BaseService):
             msg = "Cannot delete builtin policy"
             raise BuiltinProtectionError(msg)
 
+        # Bulk delete with a row-count check: a concurrent delete that removed
+        # the row first turns into a not-found error here instead of a second
+        # successful delete with a duplicated lifecycle event.
+        delete_result = await self.session.exec(sa_delete(Policy).where(col(Policy.id) == policy_id))
+        if delete_result.rowcount == 0:
+            msg = f"Policy {policy_id} not found"
+            raise PolicyNotFoundError(msg)
+
         result = await self.session.exec(select(Role).where(Role.policy_names.contains([policy.name])))  # type: ignore[attr-defined]
         affected_roles = result.all()
         affected_count = len(affected_roles)
@@ -488,7 +497,6 @@ class PolicyService(BaseService):
             role.policy_names = [n for n in role.policy_names if n != policy.name]
             self.session.add(role)
 
-        await self.session.delete(policy)
         await self.session.commit()
 
         logger.info("Deleted policy", policy_id=str(policy_id))

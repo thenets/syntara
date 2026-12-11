@@ -7,8 +7,9 @@ from uuid import UUID
 
 import structlog
 from sqlalchemy import case, false, func, or_
+from sqlalchemy import delete as sa_delete
 from sqlalchemy.exc import IntegrityError
-from sqlmodel import select
+from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from syntara.audit.dispatcher import AuditEventDispatcher
@@ -337,7 +338,17 @@ class RoleAssignmentService:
             _principal_id, _group_id
         )
 
-        await self.session.delete(assignment)
+        # Bulk delete with a row-count check: a concurrent revoke that removed
+        # the row first turns into the same validation error as revoking a
+        # missing assignment instead of a second successful revoke with a
+        # duplicated event.
+        delete_stmt = sa_delete(RoleAssignment).where(col(RoleAssignment.id) == assignment_id)
+        if project_id is not None:
+            delete_stmt = delete_stmt.where(col(RoleAssignment.project_id) == project_id)
+        delete_result = await self.session.exec(delete_stmt)
+        if delete_result.rowcount == 0:
+            msg = f"Role assignment {assignment_id} not found"
+            raise SafeValueError(msg)
         await self.session.commit()
 
         logger.info("Revoked role assignment", assignment_id=str(assignment_id))

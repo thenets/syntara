@@ -181,9 +181,10 @@ class TestDeleteServiceAccount:
 
         await service.delete_service_account(uuid4())
 
-        # 3 exec calls: select SA, credential delete, role assignment delete
-        assert mock_session.exec.call_count == 3
-        mock_session.delete.assert_called_once_with(mock_sa)
+        # 4 exec calls: select SA, credential delete, role assignment delete,
+        # SA row bulk delete
+        assert mock_session.exec.call_count == 4
+        mock_session.delete.assert_not_called()
         mock_session.commit.assert_called_once()
 
     @pytest.mark.asyncio
@@ -203,8 +204,9 @@ class TestDeleteServiceAccount:
 
         # Inspect the delete statements passed to exec
         exec_calls = mock_session.exec.call_args_list
-        # Call 0: select SA, Call 1: credential delete, Call 2: role delete
-        assert len(exec_calls) == 3
+        # Call 0: select SA, Call 1: credential delete, Call 2: role delete,
+        # Call 3: SA row bulk delete
+        assert len(exec_calls) == 4
 
         # Verify credential delete targets the SA's credentials
         cred_delete_stmt = exec_calls[1][0][0]
@@ -215,6 +217,11 @@ class TestDeleteServiceAccount:
         role_stmt_str = str(role_delete_stmt)
         assert "role_assignments" in role_stmt_str
         assert "is_builtin" in role_stmt_str
+
+        # Verify the SA row itself is deleted by primary key
+        sa_delete_stmt = exec_calls[3][0][0]
+        assert "service_accounts" in str(sa_delete_stmt)
+        assert sa_id in list(sa_delete_stmt.compile().params.values())
 
     @pytest.mark.asyncio
     async def test_delete_raises_not_found(self, service: ServiceAccountService, mock_session: AsyncMock) -> None:

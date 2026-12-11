@@ -606,7 +606,9 @@ class TestDeleteCredential:
         await service.delete_credential(credential.id)
 
         mock_secret_service.delete_secret.assert_awaited_once_with(secret_id)
-        mock_session.delete.assert_awaited_once_with(credential)
+        delete_stmt = mock_session.exec.call_args_list[-1][0][0]
+        assert "DELETE FROM credentials" in str(delete_stmt)
+        assert credential.id in list(delete_stmt.compile().params.values())
 
     @pytest.mark.asyncio
     async def test_deletes_credential_without_secret(
@@ -633,7 +635,9 @@ class TestDeleteCredential:
         await service.delete_credential(credential.id)
 
         mock_secret_service.delete_secret.assert_not_called()
-        mock_session.delete.assert_awaited_once_with(credential)
+        delete_stmt = mock_session.exec.call_args_list[-1][0][0]
+        assert "DELETE FROM credentials" in str(delete_stmt)
+        assert credential.id in list(delete_stmt.compile().params.values())
 
     @pytest.mark.asyncio
     async def test_logs_warning_when_workflows_reference_credential(
@@ -667,7 +671,9 @@ class TestDeleteCredential:
             mock_logger.warning.assert_called_once()
             assert "still referenced by workflows" in mock_logger.warning.call_args[0][0]
 
-        mock_session.delete.assert_awaited_once_with(credential)
+        delete_stmt = mock_session.exec.call_args_list[-1][0][0]
+        assert "DELETE FROM credentials" in str(delete_stmt)
+        assert credential.id in list(delete_stmt.compile().params.values())
 
     @pytest.mark.asyncio
     async def test_raises_credential_in_use_when_integrations_reference_it(

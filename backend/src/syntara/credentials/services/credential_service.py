@@ -14,9 +14,10 @@ import structlog
 from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives.serialization import load_pem_private_key, load_ssh_private_key
 from sqlalchemy import Select, case, func, literal_column, or_
+from sqlalchemy import delete as sa_delete
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import selectinload
-from sqlmodel import select
+from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 from sqlmodel.sql._expression_select_cls import SelectOfScalar
 
@@ -697,8 +698,14 @@ class CredentialService(UserReferenceResolverMixin, BaseService):
         if secret_id:
             await self._secret_service.delete_secret(secret_id)
 
-        await self.session.delete(credential)
         try:
+            # Bulk delete with a row-count check: a concurrent delete that
+            # removed the row first turns into a not-found error here instead
+            # of a second successful delete with a duplicated lifecycle event.
+            delete_result = await self.session.exec(sa_delete(Credential).where(col(Credential.id) == credential_id))
+            if delete_result.rowcount == 0:
+                msg = f"Credential with ID '{credential_id}' not found"
+                raise CredentialNotFoundError(msg)
             await self.session.commit()
         except IntegrityError as exc:
             await self.session.rollback()
