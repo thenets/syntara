@@ -772,6 +772,111 @@ class TestCheckLoopBodyCompletionGuard:
         assert "loop_node" in pending, "Healthy loop should be re-scheduled"
 
 
+class TestBodylessForEachLoopCompletion:
+    """A for_each loop with items but nothing wired to its iterate port.
+
+    With no iterate-port body there is no body completion that could
+    re-trigger the controller, so the engine must advance the loop itself:
+    it consumes its items, reaches its "complete" port, and that port's
+    successors run — the same end state an empty item list already produces.
+    """
+
+    @staticmethod
+    def _build_bodyless_loop_graph(items: list[Any]) -> WorkflowGraph:
+        """Build: trigger -> loop_node (for_each over items) -> after (complete port only)."""
+        backend = InMemoryGraphBackend()
+        backend.add_node("trigger", {"id": "trigger", "type": "manual_trigger", "parameters": {}})
+        backend.add_node(
+            "loop_node",
+            {"id": "loop_node", "type": "loop", "parameters": {"type": "for_each", "items": items}},
+        )
+        backend.add_node("after", {"id": "after", "type": "script_python", "parameters": {}})
+        backend.add_edge("trigger", "loop_node")
+        backend.add_edge("loop_node", "after", {"from_port": "complete"})
+        return WorkflowGraph(backend)
+
+    @staticmethod
+    def _install_activity_mock(mock_wf: MagicMock) -> None:
+        """Route loop activities through the same port logic as the real activity."""
+
+        async def _execute_activity(
+            activity_name: object, args: list[Any] | None = None, **_kwargs: object
+        ) -> dict[str, Any]:
+            if activity_name != ActivityName.LOOP:
+                return {"output": {"result": "done"}}
+            input_config = args[0] if args else {}
+            current_index = input_config.get("current_index", 0)
+            items = input_config.get("items") or []
+            if current_index < len(items):
+                next_port, next_index = "iterate", current_index + 1
+            else:
+                next_port, next_index = "complete", current_index
+            return {
+                "output": {
+                    "iteration_count": current_index,
+                    "iteration_results": {} if next_port == "complete" else None,
+                },
+                "control": {"next_port": next_port, "next_index": next_index, "current_index": current_index},
+            }
+
+        mock_wf.execute_activity = AsyncMock(side_effect=_execute_activity)
+
+    @staticmethod
+    def _install_wait_mock(mock_wf: MagicMock) -> None:
+        """Make workflow.wait behave like asyncio.wait on the pending tasks."""
+
+        async def _wait(wait_tasks: list[Any], **_kwargs: object) -> tuple[list[Any], list[Any]]:
+            return await asyncio.wait(wait_tasks, return_when=asyncio.FIRST_COMPLETED)
+
+        mock_wf.wait = _wait
+
+    @pytest.mark.asyncio
+    async def test_items_without_iterate_body_completes_and_runs_complete_port(
+        self,
+        _mock_temporal_workflow: MagicMock,  # noqa: PT019
+    ) -> None:
+        """Two items, no iterate body: the loop advances itself and runs "after"."""
+        wf = _make_workflow()
+        graph = self._build_bodyless_loop_graph([1, 2])
+        self._install_activity_mock(_mock_temporal_workflow)
+        self._install_wait_mock(_mock_temporal_workflow)
+
+        loop_node = graph.get_node("loop_node")
+        pending: dict[str, asyncio.Task[Any]] = {
+            "loop_node": asyncio.create_task(wf._execute_node(node=loop_node, graph=graph))
+        }
+        await wf._process_pending_tasks(pending, graph)
+
+        assert wf.node_control_data["loop_node"]["next_port"] == "complete"
+        assert wf.resolver.has_namespace("after")
+        assert wf.resolver.get_namespace("after")["status"] == "completed"
+        assert wf.resolver.get_namespace("loop_node")["iteration_count"] == 2
+        assert wf.failed_nodes == {}
+
+    @pytest.mark.asyncio
+    async def test_empty_items_still_runs_complete_port_successors(
+        self,
+        _mock_temporal_workflow: MagicMock,  # noqa: PT019
+    ) -> None:
+        """No items: the loop routes to "complete" on its first run."""
+        wf = _make_workflow()
+        graph = self._build_bodyless_loop_graph([])
+        self._install_activity_mock(_mock_temporal_workflow)
+        self._install_wait_mock(_mock_temporal_workflow)
+
+        loop_node = graph.get_node("loop_node")
+        pending: dict[str, asyncio.Task[Any]] = {
+            "loop_node": asyncio.create_task(wf._execute_node(node=loop_node, graph=graph))
+        }
+        await wf._process_pending_tasks(pending, graph)
+
+        assert wf.node_control_data["loop_node"]["next_port"] == "complete"
+        assert wf.resolver.has_namespace("after")
+        assert wf.resolver.get_namespace("after")["status"] == "completed"
+        assert wf.resolver.get_namespace("loop_node")["iteration_count"] == 0
+        assert wf.failed_nodes == {}
+
+
 class TestClearLoopBodyEdgeCases:
     """Additional edge cases for clearing loop body state."""
 

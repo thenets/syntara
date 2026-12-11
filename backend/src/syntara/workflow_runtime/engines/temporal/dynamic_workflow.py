@@ -1054,6 +1054,17 @@ class OrchestratorWorkflow(WorkflowRetryMixin, WorkflowConvergeMixin, WorkflowAp
                 self._active_ep_nodes.add(successor.id)
             self._handle_converge_timeout(successor.id, graph, pending_tasks)
 
+        # A for_each loop routed to "iterate" with nothing wired to that port has
+        # no body whose completion could re-trigger the controller. Advance it
+        # directly so it consumes its items and reaches its "complete" port,
+        # whose successors then run — the same end state an empty item list
+        # already produces.
+        if is_loop_iterate and not successors and isinstance(self.loop_state.get(completed_node_id), ForEachLoopState):
+            workflow.logger.info(
+                f"Loop {completed_node_id} has no iterate-port body — advancing it directly to completion"
+            )
+            pending_tasks[completed_node_id] = asyncio.create_task(self._execute_node(node=completed_node, graph=graph))
+
         # Check if a loop body just completed and needs re-iteration
         self._check_loop_body_completion(completed_node_id, graph, pending_tasks)
 
