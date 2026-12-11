@@ -368,7 +368,10 @@ class ExecutionCreate(SQLModel):
 
     workflow_id: UUID = Field(..., description="Workflow ID to execute")
     input_data: dict[str, Any] = Field(default_factory=dict, description="Input data for workflow execution")
-    trigger_node_id: str = Field(description="Trigger node ID to start from")
+    trigger_node_id: str | None = Field(
+        default=None,
+        description="Trigger node ID to start from; defaults to the first manual trigger when omitted",
+    )
     use_published: bool = Field(
         default=False, description="If true, run the published version instead of the current version"
     )

@@ -188,22 +188,33 @@ class NodeType(str, Enum):
 
 def resolve_trigger_node(
     workflow_def: dict[str, Any],
-    trigger_node_id: str,
+    trigger_node_id: str | None,
 ) -> tuple[str, dict[str, Any]]:
     """Resolve a trigger node from a workflow definition.
 
     Args:
         workflow_def: Complete workflow definition dict.
-        trigger_node_id: Trigger node ID to look up.
+        trigger_node_id: Trigger node ID to look up. When None, the first
+            manual trigger in the definition is used.
 
     Returns:
         Tuple of (resolved trigger_node_id, trigger node dict).
 
     Raises:
-        SafeValueError: If no matching trigger is found.
+        SafeValueError: If no matching trigger is found, or trigger_node_id
+            is None and the definition has no manual trigger.
 
     """
-    for trigger in workflow_def.get("triggers", []):
+    triggers = workflow_def.get("triggers", [])
+    if trigger_node_id is None:
+        for trigger in triggers:
+            if trigger.get("type") == NodeType.MANUAL_TRIGGER.value:
+                resolved_id = trigger.get("id")
+                if resolved_id is not None:
+                    return resolved_id, trigger
+        msg = "No manual trigger found in workflow; trigger_node_id is required"
+        raise SafeValueError(msg)
+    for trigger in triggers:
         if trigger.get("id") == trigger_node_id:
             return trigger_node_id, trigger
     msg = f"Specified trigger_node_id '{trigger_node_id}' not found in workflow triggers"

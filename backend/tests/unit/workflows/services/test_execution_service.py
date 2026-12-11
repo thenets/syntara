@@ -752,6 +752,135 @@ class TestCreateExecution:
         assert result.interface == "api"
 
 
+@pytest.mark.asyncio
+async def test_create_execution_without_trigger_node_id_defaults_to_first_manual_trigger() -> None:
+    """Omitting trigger_node_id starts the workflow's single manual trigger."""
+    mock_session = Mock(spec=AsyncSession)
+
+    workflow_id = uuid4()
+    version_id = uuid4()
+    user_id = uuid4()
+
+    workflow = Mock(spec=Workflow)
+    workflow.id = workflow_id
+    workflow.name = "test-workflow"
+    workflow.is_enabled = True
+    workflow.project_id = uuid4()
+
+    workflow_version = Mock(spec=WorkflowVersion)
+    workflow_version.id = version_id
+    workflow_version.version = 1
+    workflow_version.schema_version = "2.1.0"
+    workflow_version.workflow_definition = {
+        "triggers": [{"id": "trigger_1", "type": NodeType.MANUAL_TRIGGER, "parameters": {}}],
+    }
+
+    mock_result = Mock()
+    mock_result.first = Mock(return_value=(workflow, workflow_version))
+    mock_session.exec = AsyncMock(side_effect=_exec_results(mock_result))
+    mock_session.scalar = AsyncMock(return_value=0)
+    mock_session.add = Mock()
+    mock_session.commit = AsyncMock()
+    mock_session.refresh = AsyncMock()
+
+    mock_user = Mock(spec=User)
+    mock_user.id = user_id
+    service = ExecutionService(session=mock_session, user=mock_user, temporal_service=None)
+
+    result = await service.create_execution(workflow_id=workflow_id, input_data={}, trigger_node_id=None)
+
+    execution = mock_session.add.call_args[0][0]
+    assert execution.trigger_node_id == "trigger_1"
+    assert execution.trigger_type == NodeType.MANUAL_TRIGGER
+    assert result.trigger_node_id == "trigger_1"
+
+
+@pytest.mark.asyncio
+async def test_create_execution_without_trigger_node_id_picks_first_manual_among_many() -> None:
+    """With several triggers, the default is the first manual trigger, not the first trigger."""
+    mock_session = Mock(spec=AsyncSession)
+
+    workflow_id = uuid4()
+    version_id = uuid4()
+    user_id = uuid4()
+
+    workflow = Mock(spec=Workflow)
+    workflow.id = workflow_id
+    workflow.name = "test-workflow"
+    workflow.is_enabled = True
+    workflow.project_id = uuid4()
+
+    workflow_version = Mock(spec=WorkflowVersion)
+    workflow_version.id = version_id
+    workflow_version.version = 1
+    workflow_version.schema_version = "2.1.0"
+    workflow_version.workflow_definition = {
+        "triggers": [
+            {"id": "webhook_1", "type": NodeType.WEBHOOK_TRIGGER, "parameters": {}},
+            {"id": "manual_1", "type": NodeType.MANUAL_TRIGGER, "parameters": {}},
+            {"id": "manual_2", "type": NodeType.MANUAL_TRIGGER, "parameters": {}},
+        ],
+    }
+
+    mock_result = Mock()
+    mock_result.first = Mock(return_value=(workflow, workflow_version))
+    mock_session.exec = AsyncMock(side_effect=_exec_results(mock_result))
+    mock_session.scalar = AsyncMock(return_value=0)
+    mock_session.add = Mock()
+    mock_session.commit = AsyncMock()
+    mock_session.refresh = AsyncMock()
+
+    mock_user = Mock(spec=User)
+    mock_user.id = user_id
+    service = ExecutionService(session=mock_session, user=mock_user, temporal_service=None)
+
+    result = await service.create_execution(workflow_id=workflow_id, input_data={}, trigger_node_id=None)
+
+    execution = mock_session.add.call_args[0][0]
+    assert execution.trigger_node_id == "manual_1"
+    assert execution.trigger_type == NodeType.MANUAL_TRIGGER
+    assert result.trigger_node_id == "manual_1"
+
+
+@pytest.mark.asyncio
+async def test_create_execution_without_trigger_node_id_fails_without_manual_trigger() -> None:
+    """Omitting trigger_node_id is rejected when no manual trigger exists."""
+    mock_session = Mock(spec=AsyncSession)
+
+    workflow_id = uuid4()
+    version_id = uuid4()
+    user_id = uuid4()
+
+    workflow = Mock(spec=Workflow)
+    workflow.id = workflow_id
+    workflow.name = "test-workflow"
+    workflow.is_enabled = True
+    workflow.project_id = uuid4()
+
+    workflow_version = Mock(spec=WorkflowVersion)
+    workflow_version.id = version_id
+    workflow_version.version = 1
+    workflow_version.schema_version = "2.1.0"
+    workflow_version.workflow_definition = {
+        "triggers": [{"id": "schedule_1", "type": NodeType.SCHEDULED_TRIGGER, "parameters": {}}],
+    }
+
+    mock_result = Mock()
+    mock_result.first = Mock(return_value=(workflow, workflow_version))
+    mock_session.exec = AsyncMock(side_effect=_exec_results(mock_result))
+    mock_session.scalar = AsyncMock(return_value=0)
+    mock_session.add = Mock()
+    mock_session.commit = AsyncMock()
+    mock_session.refresh = AsyncMock()
+
+    mock_user = Mock(spec=User)
+    mock_user.id = user_id
+    service = ExecutionService(session=mock_session, user=mock_user, temporal_service=None)
+
+    with pytest.raises(SafeValueError, match="manual trigger"):
+        await service.create_execution(workflow_id=workflow_id, input_data={}, trigger_node_id=None)
+
+
 class TestConcurrencyCheck:
     """Unit tests for count_active_executions and the concurrency gate."""
 

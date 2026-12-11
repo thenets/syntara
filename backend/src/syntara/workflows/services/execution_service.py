@@ -297,7 +297,7 @@ class ExecutionService(UserReferenceResolverMixin, BaseService):
         self,
         workflow_id: UUID,
         input_data: dict[str, Any],
-        trigger_node_id: str,
+        trigger_node_id: str | None,
         *,
         use_published: bool = False,
     ) -> ExecutionRead:
@@ -312,7 +312,8 @@ class ExecutionService(UserReferenceResolverMixin, BaseService):
         Args:
             workflow_id: ID of workflow to execute
             input_data: Input parameters for the workflow
-            trigger_node_id: Trigger node ID to start from
+            trigger_node_id: Trigger node ID to start from; None uses the
+                first manual trigger in the definition
             use_published: If True, use the published version instead of current version
 
         Returns:
