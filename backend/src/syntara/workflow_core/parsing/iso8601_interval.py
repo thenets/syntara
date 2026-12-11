@@ -179,12 +179,40 @@ class ParsedInterval:
 
     Exactly one of ``duration`` (fixed-length) or ``calendar_months``
     (calendar-based, from years/months) is set.
+
+    ``calendar_days`` is set (only alongside ``duration``) when the duration
+    uses whole day/week units only (e.g. P1D, P7D, P1W) — the same timedelta
+    is also expressible with time units (PT24H), but only the day/week forms
+    denote nominal calendar days that a timezone can anchor to wall-clock
+    time.
     """
 
     start_at: datetime
     end_at: datetime | None
     duration: timedelta | None
     calendar_months: int | None
+    calendar_days: int | None = None
+
+
+def _whole_day_count(duration_str: str) -> int | None:
+    """Return the whole-day count when the duration uses day/week units only.
+
+    ``P1D``/``P1W`` describe nominal calendar days, while ``PT24H`` describes
+    fixed elapsed time; both parse to the same timedelta, so callers that need
+    the distinction use this instead of inspecting the timedelta.
+
+    Returns None when the duration contains hours, minutes or seconds, or no
+    day/week units at all.
+    """
+    match = _DURATION_PATTERN.match(duration_str)
+    if not match:
+        return None
+    weeks = int(match.group(3) or 0)
+    days = int(match.group(4) or 0)
+    has_time_units = bool(int(match.group(5) or 0) or int(match.group(6) or 0) or float(match.group(7) or 0))
+    if has_time_units or not (weeks or days):
+        return None
+    return weeks * 7 + days
 
 
 def parse_iso8601_repeating_interval(interval: str) -> ParsedInterval:
@@ -242,7 +270,13 @@ def parse_iso8601_repeating_interval(interval: str) -> ParsedInterval:
         return ParsedInterval(start_at=start_at, end_at=end_at, duration=None, calendar_months=total_months)
 
     duration = parse_iso8601_duration(duration_str)
-    return ParsedInterval(start_at=start_at, end_at=end_at, duration=duration, calendar_months=None)
+    return ParsedInterval(
+        start_at=start_at,
+        end_at=end_at,
+        duration=duration,
+        calendar_months=None,
+        calendar_days=_whole_day_count(duration_str),
+    )
 
 
 __all__ = [

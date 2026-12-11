@@ -7,6 +7,7 @@ objects used to create and manage Temporal Schedules.
 
 from datetime import datetime, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from temporalio.client import (
     ScheduleCalendarSpec,
@@ -61,6 +62,29 @@ def _interval_to_calendar_spec(start: datetime, total_months: int) -> ScheduleCa
     )
 
 
+def _days_to_calendar_spec(start: datetime, tz: str, days: int) -> ScheduleCalendarSpec:
+    """Build a calendar spec for a whole-day interval that honours *tz*.
+
+    ``ScheduleIntervalSpec`` counts fixed elapsed time and ignores
+    ``time_zone_name``, so a daily or weekly schedule in a zone with daylight
+    saving would drift by an hour after each transition. A calendar spec
+    pinned to the start's local wall-clock time fires at the same local time
+    year-round instead.
+    """
+    local = start.astimezone(ZoneInfo(tz))
+    if days == 1:
+        return ScheduleCalendarSpec(
+            minute=[ScheduleRange(local.minute)],
+            hour=[ScheduleRange(local.hour)],
+        )
+    # Weekly: anchor to the start's local weekday (0 = Sunday, as Temporal expects).
+    return ScheduleCalendarSpec(
+        minute=[ScheduleRange(local.minute)],
+        hour=[ScheduleRange(local.hour)],
+        day_of_week=[ScheduleRange(local.isoweekday() % 7)],
+    )
+
+
 def parse_iso8601_interval(interval: str, tz: str | None = None) -> ScheduleSpec:
     """Parse an ISO 8601 repeating interval into a Temporal ScheduleSpec.
 
@@ -72,6 +96,11 @@ def parse_iso8601_interval(interval: str, tz: str | None = None) -> ScheduleSpec
     Durations containing months or years (e.g. P1M, P1Y) are automatically
     converted to calendar specs so Temporal can evaluate them with full
     calendar awareness instead of approximating with fixed-day timedeltas.
+
+    Whole-day durations (P1D, P7D, P1W) are also converted to calendar specs
+    when a timezone is given, so the schedule keeps the same local wall-clock
+    time across daylight-saving transitions. Durations with time components
+    (PT2H30M) stay on the elapsed-time interval branch.
 
     Args:
         interval: ISO 8601 repeating interval string.
@@ -98,6 +127,15 @@ def parse_iso8601_interval(interval: str, tz: str | None = None) -> ScheduleSpec
     if parsed.duration is None:
         msg = f"Invalid ISO 8601 repeating interval: '{interval}'"
         raise SafeValueError(msg)
+
+    if tz and parsed.calendar_days in (1, 7):
+        cal_spec = _days_to_calendar_spec(parsed.start_at, tz, parsed.calendar_days)
+        return ScheduleSpec(
+            calendars=[cal_spec],
+            start_at=parsed.start_at,
+            end_at=parsed.end_at,
+            time_zone_name=tz,
+        )
 
     return ScheduleSpec(
         intervals=[ScheduleIntervalSpec(every=parsed.duration)],
