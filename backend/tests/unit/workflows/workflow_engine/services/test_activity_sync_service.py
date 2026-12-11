@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, Mock, call, patch
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import Select
+from sqlalchemy import Select, Update
 from temporalio.api.enums.v1 import EventType
 from temporalio.client import WorkflowExecutionStatus, WorkflowQueryRejectedError
 from temporalio.exceptions import ApplicationError
@@ -5557,7 +5557,9 @@ class TestReconcileStaleExecutions:
         mock_result_list.all.return_value = [execution]
         mock_result_single = Mock()
         mock_result_single.one_or_none.return_value = execution
-        mock_session.exec = AsyncMock(side_effect=[mock_result_list, mock_result_single])
+        mock_session.exec = AsyncMock(
+            side_effect=[mock_result_list, mock_result_single, self._update_result()],
+        )
 
         mock_event = Mock()
         mock_event.event_type = EventType.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED
@@ -5571,7 +5573,8 @@ class TestReconcileStaleExecutions:
             await service.reconcile_stale_executions()
             mock_snapshot.assert_awaited_once()
 
-        assert execution.status == ExecutionStatus.COMPLETED
+        update_values = self._executed_updates(mock_session)[0].compile().params
+        assert update_values["status"] == ExecutionStatus.COMPLETED
         mock_session.commit.assert_awaited()
 
     @pytest.mark.asyncio
@@ -5587,7 +5590,9 @@ class TestReconcileStaleExecutions:
         mock_result_list.all.return_value = [execution]
         mock_result_single = Mock()
         mock_result_single.one_or_none.return_value = execution
-        mock_session.exec = AsyncMock(side_effect=[mock_result_list, mock_result_single])
+        mock_session.exec = AsyncMock(
+            side_effect=[mock_result_list, mock_result_single, self._update_result()],
+        )
 
         mock_event = Mock()
         mock_event.event_type = EventType.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED
@@ -5600,8 +5605,9 @@ class TestReconcileStaleExecutions:
         with patch.object(service, "_publish_snapshot", new_callable=AsyncMock):
             await service.reconcile_stale_executions()
 
-        assert execution.status == ExecutionStatus.COMPLETED
-        assert execution.completed_at == created_at + timedelta(microseconds=1)
+        update_values = self._executed_updates(mock_session)[0].compile().params
+        assert update_values["status"] == ExecutionStatus.COMPLETED
+        assert update_values["completed_at"] == created_at + timedelta(microseconds=1)
 
     @pytest.mark.asyncio
     async def test_failed_workflow_updates_db(self) -> None:
@@ -5613,7 +5619,9 @@ class TestReconcileStaleExecutions:
         mock_result_list.all.return_value = [execution]
         mock_result_single = Mock()
         mock_result_single.one_or_none.return_value = execution
-        mock_session.exec = AsyncMock(side_effect=[mock_result_list, mock_result_single])
+        mock_session.exec = AsyncMock(
+            side_effect=[mock_result_list, mock_result_single, self._update_result()],
+        )
 
         mock_event = Mock()
         mock_event.event_type = EventType.EVENT_TYPE_WORKFLOW_EXECUTION_FAILED
@@ -5628,8 +5636,9 @@ class TestReconcileStaleExecutions:
         with patch.object(service, "_publish_snapshot", new_callable=AsyncMock):
             await service.reconcile_stale_executions()
 
-        assert execution.status == ExecutionStatus.FAILED
-        assert execution.error_details == "activity timed out"
+        update_values = self._executed_updates(mock_session)[0].compile().params
+        assert update_values["status"] == ExecutionStatus.FAILED
+        assert update_values["error_details"] == "activity timed out"
 
     @pytest.mark.asyncio
     async def test_still_running_in_temporal_is_skipped(self) -> None:
@@ -5660,7 +5669,9 @@ class TestReconcileStaleExecutions:
         mock_result_list.all.return_value = [exec_bad, exec_good]
         mock_result_single = Mock()
         mock_result_single.one_or_none.return_value = exec_good
-        mock_session.exec = AsyncMock(side_effect=[mock_result_list, mock_result_single])
+        mock_session.exec = AsyncMock(
+            side_effect=[mock_result_list, mock_result_single, self._update_result()],
+        )
 
         mock_handle_bad = AsyncMock()
         mock_handle_bad.describe = AsyncMock(side_effect=TemporalError("connection lost"))
@@ -5681,7 +5692,8 @@ class TestReconcileStaleExecutions:
         with patch.object(service, "_publish_snapshot", new_callable=AsyncMock):
             await service.reconcile_stale_executions()
 
-        assert exec_good.status == ExecutionStatus.COMPLETED
+        update_values = self._executed_updates(mock_session)[0].compile().params
+        assert update_values["status"] == ExecutionStatus.COMPLETED
 
     @pytest.mark.asyncio
     async def test_missing_close_event_forces_failed(self) -> None:
@@ -5693,7 +5705,9 @@ class TestReconcileStaleExecutions:
         mock_result_list.all.return_value = [execution]
         mock_result_single = Mock()
         mock_result_single.one_or_none.return_value = execution
-        mock_session.exec = AsyncMock(side_effect=[mock_result_list, mock_result_single])
+        mock_session.exec = AsyncMock(
+            side_effect=[mock_result_list, mock_result_single, self._update_result()],
+        )
 
         mock_client.get_workflow_handle = Mock(
             return_value=self._make_temporal_handle("COMPLETED", events=[]),
@@ -5702,8 +5716,9 @@ class TestReconcileStaleExecutions:
         with patch.object(service, "_publish_snapshot", new_callable=AsyncMock):
             await service.reconcile_stale_executions()
 
-        assert execution.status == ExecutionStatus.FAILED
-        assert "close event could not be retrieved" in execution.error_details
+        update_values = self._executed_updates(mock_session)[0].compile().params
+        assert update_values["status"] == ExecutionStatus.FAILED
+        assert "close event could not be retrieved" in update_values["error_details"]
         mock_session.commit.assert_awaited()
 
     @pytest.mark.asyncio
@@ -5717,7 +5732,9 @@ class TestReconcileStaleExecutions:
         mock_result_list.all.return_value = [exec_bad, exec_good]
         mock_result_single = Mock()
         mock_result_single.one_or_none.return_value = exec_good
-        mock_session.exec = AsyncMock(side_effect=[mock_result_list, mock_result_single])
+        mock_session.exec = AsyncMock(
+            side_effect=[mock_result_list, mock_result_single, self._update_result()],
+        )
 
         mock_handle_bad = AsyncMock()
         mock_handle_bad.describe = AsyncMock(side_effect=RuntimeError("unexpected"))
@@ -5738,7 +5755,8 @@ class TestReconcileStaleExecutions:
         with patch.object(service, "_publish_snapshot", new_callable=AsyncMock):
             await service.reconcile_stale_executions()
 
-        assert exec_good.status == ExecutionStatus.COMPLETED
+        update_values = self._executed_updates(mock_session)[0].compile().params
+        assert update_values["status"] == ExecutionStatus.COMPLETED
 
     @pytest.mark.asyncio
     async def test_db_query_failure_is_caught(self) -> None:
@@ -5803,6 +5821,22 @@ class TestReconcileStaleExecutions:
 
         mock_session.commit.assert_not_awaited()
 
+    @staticmethod
+    def _update_result(*, rowcount: int = 1) -> Mock:
+        """Mock the result of the conditional UPDATE that claims a terminal transition."""
+        result = Mock()
+        result.rowcount = rowcount
+        return result
+
+    @staticmethod
+    def _executed_updates(mock_session: AsyncMock) -> list[Update]:
+        """Return every update(Execution) statement the service executed."""
+        return [
+            executed_call.args[0]
+            for executed_call in mock_session.exec.call_args_list
+            if isinstance(executed_call.args[0], Update)
+        ]
+
     def _make_paused_approval_execution(self) -> Mock:
         """Create a mock execution PAUSED awaiting an approval decision."""
         execution = Mock(spec=Execution)
@@ -5847,8 +5881,14 @@ class TestReconcileStaleExecutions:
             return_value=self._make_temporal_handle("COMPLETED", events=[mock_event]),
         )
 
-        async def _exec(stmt: Select[tuple[Execution]]) -> Mock:
+        update_stmts: list[Update] = []
+
+        async def _exec(stmt: Select[tuple[Execution]] | Update) -> Mock:
             result = Mock()
+            if isinstance(stmt, Update):
+                update_stmts.append(stmt)
+                result.rowcount = 1
+                return result
             result.all.return_value = [execution] if self._status_query_matches(stmt, execution.status) else []
             result.one_or_none.return_value = execution
             return result
@@ -5858,7 +5898,83 @@ class TestReconcileStaleExecutions:
         with patch.object(service, "_publish_snapshot", new_callable=AsyncMock):
             await service.reconcile_stale_executions()
 
-        assert execution.status == ExecutionStatus.COMPLETED
+        assert update_stmts[0].compile().params["status"] == ExecutionStatus.COMPLETED
+
+
+def _make_racing_reconcile_execution(*, execution_id: UUID | None = None) -> Mock:
+    """Create a mock execution RUNNING, as the stale-execution sweep would find it."""
+    execution = Mock(spec=Execution)
+    execution.id = execution_id or uuid4()
+    execution.temporal_workflow_id = f"workflow-{execution.id}"
+    execution.status = ExecutionStatus.RUNNING
+    execution.created_at = datetime(2026, 1, 1, tzinfo=UTC)
+    execution.activities = []
+    return execution
+
+
+def _make_racing_reconcile_claim_session(execution_id: UUID, *, rowcount: int) -> AsyncMock:
+    """Build a session whose re-read still sees RUNNING and whose claim UPDATE reports ``rowcount``.
+
+    Each racing worker gets its own ORM instance, so a plain re-read in the
+    second worker still shows RUNNING even after the first worker has already
+    staged its own transition.
+    """
+    session = AsyncMock()
+    session.__aenter__ = AsyncMock(return_value=session)
+    session.__aexit__ = AsyncMock(return_value=None)
+    re_read_result = Mock()
+    re_read_result.one_or_none.return_value = _make_racing_reconcile_execution(execution_id=execution_id)
+    update_result = Mock()
+    update_result.rowcount = rowcount
+    session.exec = AsyncMock(side_effect=[re_read_result, update_result])
+    return session
+
+
+@pytest.mark.asyncio
+async def test_racing_reconcilers_publish_a_single_final_snapshot() -> None:
+    """Two workers racing to reconcile one execution must publish exactly one snapshot.
+
+    Both workers re-read the execution before either commits, so the plain
+    re-read cannot decide who wins: whichever worker's guarded UPDATE stops
+    matching the execution must skip without publishing a duplicate
+    final_snapshot.
+    """
+    mock_client = AsyncMock()
+    service = ActivitySyncService(
+        temporal_client=mock_client,
+        session_factory=Mock(),
+    )
+    execution = _make_racing_reconcile_execution()
+
+    mock_event = Mock()
+    mock_event.event_type = EventType.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED
+    mock_event.event_time = datetime(2026, 1, 1, 0, 5, tzinfo=UTC)
+    mock_event.workflow_execution_completed_event_attributes = None
+    mock_handle = AsyncMock()
+    mock_description = Mock()
+    mock_description.status = Mock()
+    mock_description.status.name = "COMPLETED"
+    mock_handle.describe = AsyncMock(return_value=mock_description)
+    mock_history = Mock()
+    mock_history.events = [mock_event]
+    mock_handle.fetch_history = AsyncMock(return_value=mock_history)
+    mock_client.get_workflow_handle = Mock(return_value=mock_handle)
+
+    winner_session = _make_racing_reconcile_claim_session(execution.id, rowcount=1)
+    loser_session = _make_racing_reconcile_claim_session(execution.id, rowcount=0)
+    service.session_factory = Mock(side_effect=[winner_session, loser_session])
+
+    with patch.object(service, "_publish_snapshot", new_callable=AsyncMock) as mock_snapshot:
+        outcomes = [
+            await service._reconcile_single_execution(execution),
+            await service._reconcile_single_execution(execution),
+        ]
+
+    assert outcomes == ["reconciled", "skipped"]
+    assert mock_snapshot.await_count == 1
+    assert mock_snapshot.await_args == call(execution.id, "final_snapshot")
+    winner_session.commit.assert_awaited_once()
+    loser_session.commit.assert_not_awaited()
 
 
 class TestQueryActivityIoOutputMerge:

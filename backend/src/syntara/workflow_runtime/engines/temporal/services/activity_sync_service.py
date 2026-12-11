@@ -6,13 +6,13 @@ to the database in real-time by streaming Temporal history events.
 
 import asyncio
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal
+from typing import Any, Literal, cast
 from uuid import UUID
 
 import structlog
 from sqlalchemy.ext.asyncio import async_sessionmaker
 from sqlalchemy.orm import selectinload
-from sqlmodel import select
+from sqlmodel import select, update
 from sqlmodel.ext.asyncio.session import AsyncSession
 from temporalio.api.enums.v1 import PendingActivityState
 from temporalio.api.history.v1 import HistoryEvent
@@ -411,11 +411,27 @@ class ActivitySyncService(
             if completed_at <= fresh_execution.created_at:
                 completed_at = fresh_execution.created_at + timedelta(microseconds=1)
 
-            fresh_execution.status = status
-            fresh_execution.completed_at = completed_at
+            # Claim the terminal transition atomically. The status guard in the
+            # WHERE clause means that of several workers reconciling the same
+            # execution, only the one whose UPDATE still finds a non-terminal
+            # row matches — the rest see rowcount 0 and skip, so exactly one
+            # final snapshot is published.
+            values: dict[str, Any] = {
+                "status": status,
+                "completed_at": completed_at,
+                "updated_at": datetime.now(UTC),
+            }
             if error_details:
-                fresh_execution.error_details = error_details
-            fresh_execution.updated_at = datetime.now(UTC)
+                values["error_details"] = error_details
+            update_stmt = (
+                update(Execution)
+                .where(Execution.id == execution.id)  # type: ignore[arg-type]
+                .where(Execution.status.in_(self._RECONCILABLE_EXECUTION_STATUSES))  # type: ignore[attr-defined]
+                .values(**values)
+            )
+            update_result = await session.exec(update_stmt)
+            if cast("Any", update_result).rowcount == 0:
+                return "skipped"
             await session.commit()
 
         await self._publish_snapshot(execution.id, "final_snapshot")
