@@ -76,6 +76,7 @@ from syntara.workflows.services.scheduled_trigger_service import ScheduledTrigge
 from syntara.workflows.services.webhook_trigger_service import WEBHOOK_TRIGGER_TYPES, WebhookTriggerService
 from syntara.workflows.services.workflow_diff import generate_change_summary
 from syntara.workflows.validators import (
+    get_max_wait_duration_seconds,
     get_system_continue_on_failure,
     validate_workflow_references,
     workflow_validator,
@@ -642,6 +643,7 @@ class WorkflowService(UserReferenceResolverMixin, BaseService):
         recorder = get_metrics_recorder()
         component = ComponentLabel.WORKFLOW_ENGINE
         system_cof = await get_system_continue_on_failure()
+        max_wait = await get_max_wait_duration_seconds()
 
         with recorder.time(
             MetricType.WORKFLOW_VALIDATION_DURATION,
@@ -650,6 +652,7 @@ class WorkflowService(UserReferenceResolverMixin, BaseService):
             result = workflow_validator.collect_findings(
                 workflow_definition,
                 system_continue_on_failure=system_cof,
+                max_wait_duration_seconds=max_wait,
             )
 
         has_validation_issues = _has_validation_issues(result)
@@ -1222,6 +1225,7 @@ class WorkflowService(UserReferenceResolverMixin, BaseService):
         """
         recorder = get_metrics_recorder()
         system_cof = await get_system_continue_on_failure()
+        max_wait = await get_max_wait_duration_seconds()
 
         with recorder.time(
             MetricType.WORKFLOW_VALIDATION_DURATION,
@@ -1230,6 +1234,7 @@ class WorkflowService(UserReferenceResolverMixin, BaseService):
             result = workflow_validator.collect_findings(
                 workflow_definition,
                 system_continue_on_failure=system_cof,
+                max_wait_duration_seconds=max_wait,
             )
 
         workflow.has_validation_issues = _has_validation_issues(result)
@@ -1419,9 +1424,11 @@ class WorkflowService(UserReferenceResolverMixin, BaseService):
 
         definition = target_version.workflow_definition
         system_cof = await get_system_continue_on_failure()
+        max_wait = await get_max_wait_duration_seconds()
         result = workflow_validator.collect_findings(
             definition,
             system_continue_on_failure=system_cof,
+            max_wait_duration_seconds=max_wait,
         )
         if len(definition.get("nodes", [])) == 0:
             result = ValidationResult.from_findings(
