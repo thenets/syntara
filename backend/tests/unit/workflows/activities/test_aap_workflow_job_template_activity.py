@@ -316,11 +316,12 @@ class TestAAPWorkflowJobTemplateHeartbeat:
             patch("httpx.AsyncClient.post", new_callable=AsyncMock, return_value=launch_response),
             patch("httpx.AsyncClient.get", new_callable=AsyncMock) as mock_get,
         ):
-            # Poll sequence: running, running, successful
+            # GET sequence: running, running, successful, then workflow_nodes listing
             mock_get.side_effect = [
                 running_response_1,
                 running_response_2,
                 create_workflow_workflow_job_status_response(),
+                create_workflow_nodes_response([]),
             ]
 
             activity_config = build_activity_config(workflow_job_template_id=42)
@@ -536,7 +537,11 @@ class TestAAPWorkflowJobTemplateTimeout:
             patch("time.time", side_effect=mock_time),
         ):
             # Poll sequence: running, successful
-            mock_get.side_effect = [running_response, create_workflow_workflow_job_status_response()]
+            mock_get.side_effect = [
+                running_response,
+                create_workflow_workflow_job_status_response(),
+                create_workflow_nodes_response([]),
+            ]
 
             # Configure timeout of 10 seconds (workflow completes in ~2 seconds)
             activity_config = build_activity_config(workflow_job_template_id=42, timeout=10)
@@ -663,8 +668,8 @@ class TestAAPWorkflowJobTemplateNameBasedReference:
             patch("httpx.AsyncClient.post", new_callable=AsyncMock, return_value=mocks["launch"]) as mock_post,
             patch("httpx.AsyncClient.get", new_callable=AsyncMock) as mock_get,
         ):
-            # GET calls: lookup, status
-            mock_get.side_effect = [lookup_response, mocks["status"]]
+            # GET calls: lookup, status, workflow_nodes listing
+            mock_get.side_effect = [lookup_response, mocks["status"], create_workflow_nodes_response([])]
 
             activity_config = build_activity_config(
                 workflow_job_template_name="Deploy Workflow",
@@ -879,7 +884,7 @@ class TestAAPInventoryNameBasedReference:
             patch("httpx.AsyncClient.post", new_callable=AsyncMock, return_value=mocks["launch"]) as mock_post,
             patch("httpx.AsyncClient.get", new_callable=AsyncMock) as mock_get,
         ):
-            mock_get.side_effect = [inventory_lookup, mocks["status"]]
+            mock_get.side_effect = [inventory_lookup, mocks["status"], create_workflow_nodes_response([])]
 
             activity_config = build_activity_config(
                 workflow_job_template_id=42,
@@ -1112,3 +1117,226 @@ class TestWorkflowAuditEventIntegration:
         assert isinstance(call_args[0], AAPJobLaunchedEvent)
         assert isinstance(call_args[1], AAPJobFailedEvent)
         assert call_args[1].job_status == "canceled"
+
+
+def create_workflow_nodes_response(nodes: list[dict[str, object]]) -> httpx.Response:
+    """Create a mock AAP workflow_nodes list response for a workflow job."""
+    return create_http_response(200, {"count": len(nodes), "results": nodes})
+
+
+def create_job_record_response(job_id: int, artifacts: dict[str, object]) -> httpx.Response:
+    """Create a mock AAP job record response carrying artifacts."""
+    return create_http_response(200, {"id": job_id, "status": "successful", "artifacts": artifacts})
+
+
+class TestWorkflowJobNodeArtifacts:
+    """Workflow job artifacts must be aggregated from the jobs spawned by its nodes.
+
+    The workflow job record itself does not carry artifacts; each workflow node
+    points at the individual job it spawned, and those job records hold them.
+    """
+
+    @pytest.mark.asyncio
+    async def test_node_job_artifacts_surface_in_output(self, mock_activity_context: object) -> None:
+        """Artifacts from child jobs of workflow nodes appear in the node output."""
+        launch_response = create_http_response(200, {"id": 123, "url": "/api/v2/workflow_jobs/123/"})
+        status_response = create_workflow_workflow_job_status_response(workflow_job_id=123)
+        nodes_response = create_workflow_nodes_response(
+            [
+                {"id": 1, "related": {"job": "/api/v2/jobs/501/"}},
+                {"id": 2, "related": {"job": "/api/v2/jobs/502/"}},
+            ]
+        )
+        job_501 = create_job_record_response(501, {"changed": 3})
+        job_502 = create_job_record_response(502, {"ok": 7})
+
+        with (
+            patch("httpx.AsyncClient.post", new_callable=AsyncMock, return_value=launch_response),
+            patch("httpx.AsyncClient.get", new_callable=AsyncMock) as mock_get,
+        ):
+            # GET calls: status poll, workflow_nodes, then each child job record
+            mock_get.side_effect = [status_response, nodes_response, job_501, job_502]
+
+            activity_config = build_activity_config(workflow_job_template_id=42)
+            result = await execute_aap_workflow_job_template_activity(activity_config, None)
+
+            assert result["output"]["artifacts"] == {"changed": 3, "ok": 7}
+
+            nodes_call = mock_get.call_args_list[1]
+            assert "/workflow_jobs/123/workflow_nodes/" in str(nodes_call.args[0])
+            # The listing must request a large page so node lists beyond the
+            # controller's default page size are not truncated.
+            assert nodes_call.kwargs.get("params") == {"page_size": "200"}
+
+    @pytest.mark.asyncio
+    async def test_node_job_resolved_from_summary_fields_when_related_missing(
+        self, mock_activity_context: object
+    ) -> None:
+        """A node without a related.job href still resolves its child job by ID."""
+        launch_response = create_http_response(200, {"id": 123, "url": "/api/v2/workflow_jobs/123/"})
+        status_response = create_workflow_workflow_job_status_response(workflow_job_id=123)
+        nodes_response = create_workflow_nodes_response([{"id": 1, "summary_fields": {"job": {"id": 501}}}])
+        job_501 = create_job_record_response(501, {"deployed": "web1"})
+
+        with (
+            patch("httpx.AsyncClient.post", new_callable=AsyncMock, return_value=launch_response),
+            patch("httpx.AsyncClient.get", new_callable=AsyncMock) as mock_get,
+        ):
+            mock_get.side_effect = [status_response, nodes_response, job_501]
+
+            activity_config = build_activity_config(workflow_job_template_id=42)
+            result = await execute_aap_workflow_job_template_activity(activity_config, None)
+
+            assert result["output"]["artifacts"] == {"deployed": "web1"}
+            child_call = mock_get.call_args_list[2]
+            assert "/jobs/501/" in str(child_call.args[0])
+
+    @pytest.mark.asyncio
+    async def test_nested_workflow_job_node_artifacts_fetched(self, mock_activity_context: object) -> None:
+        """A node whose child job is itself a workflow job fetches its record from workflow_jobs."""
+        launch_response = create_http_response(200, {"id": 123, "url": "/api/v2/workflow_jobs/123/"})
+        status_response = create_workflow_workflow_job_status_response(workflow_job_id=123)
+        nodes_response = create_workflow_nodes_response([{"id": 1, "related": {"job": "/api/v2/workflow_jobs/501/"}}])
+        child_workflow_job = create_job_record_response(501, {"nested": True})
+
+        with (
+            patch("httpx.AsyncClient.post", new_callable=AsyncMock, return_value=launch_response),
+            patch("httpx.AsyncClient.get", new_callable=AsyncMock) as mock_get,
+        ):
+            mock_get.side_effect = [status_response, nodes_response, child_workflow_job]
+
+            activity_config = build_activity_config(workflow_job_template_id=42)
+            result = await execute_aap_workflow_job_template_activity(activity_config, None)
+
+            assert result["output"]["artifacts"] == {"nested": True}
+            child_call = mock_get.call_args_list[2]
+            assert "/workflow_jobs/501/" in str(child_call.args[0])
+
+    @pytest.mark.asyncio
+    async def test_node_job_artifacts_included_in_completed_audit_event(self, mock_activity_context: object) -> None:
+        """Aggregated artifacts are passed to the completed audit event."""
+        launch_response = create_http_response(200, {"id": 123, "url": "/api/v2/workflow_jobs/123/"})
+        status_response = create_workflow_workflow_job_status_response(workflow_job_id=123)
+        nodes_response = create_workflow_nodes_response([{"id": 1, "related": {"job": "/api/v2/jobs/501/"}}])
+        job_501 = create_job_record_response(501, {"changed": 3})
+
+        with (
+            patch("httpx.AsyncClient.post", new_callable=AsyncMock, return_value=launch_response),
+            patch(
+                "httpx.AsyncClient.get",
+                new_callable=AsyncMock,
+                side_effect=[status_response, nodes_response, job_501],
+            ),
+            patch(_AUDIT_PATCH) as mock_dispatcher,
+        ):
+            activity_config = build_activity_config(workflow_job_template_id=42)
+            await execute_aap_workflow_job_template_activity(
+                activity_config, None, execution_id="12345678-1234-5678-1234-567812345678"
+            )
+
+            from syntara.workflows.audit.aap_job_execution import AAPJobCompletedEvent
+
+            completed_events = [
+                c.args[0]
+                for c in mock_dispatcher.dispatch.call_args_list
+                if isinstance(c.args[0], AAPJobCompletedEvent)
+            ]
+            assert len(completed_events) == 1
+            assert completed_events[0].artifacts == {"changed": 3}
+
+    @pytest.mark.asyncio
+    async def test_workflow_nodes_request_failure_falls_back_to_empty_artifacts(
+        self, mock_activity_context: object
+    ) -> None:
+        """A failed workflow_nodes request does not fail the completed workflow job."""
+        launch_response = create_http_response(200, {"id": 123, "url": "/api/v2/workflow_jobs/123/"})
+        status_response = create_workflow_workflow_job_status_response(workflow_job_id=123)
+
+        with (
+            patch("httpx.AsyncClient.post", new_callable=AsyncMock, return_value=launch_response),
+            patch(
+                "httpx.AsyncClient.get",
+                new_callable=AsyncMock,
+                side_effect=[status_response, httpx.ConnectError("connection refused")],
+            ),
+        ):
+            activity_config = build_activity_config(workflow_job_template_id=42)
+            result = await execute_aap_workflow_job_template_activity(activity_config, None)
+
+            assert result["output"]["workflow_job_status"] == "successful"
+            assert result["output"]["artifacts"] == {}
+
+    @pytest.mark.asyncio
+    async def test_child_job_request_failure_skips_that_nodes_artifacts(self, mock_activity_context: object) -> None:
+        """A child job record that fails to load is skipped without failing the activity."""
+        launch_response = create_http_response(200, {"id": 123, "url": "/api/v2/workflow_jobs/123/"})
+        status_response = create_workflow_workflow_job_status_response(workflow_job_id=123)
+        nodes_response = create_workflow_nodes_response(
+            [
+                {"id": 1, "related": {"job": "/api/v2/jobs/501/"}},
+                {"id": 2, "related": {"job": "/api/v2/jobs/502/"}},
+            ]
+        )
+        job_502 = create_job_record_response(502, {"ok": 7})
+
+        with (
+            patch("httpx.AsyncClient.post", new_callable=AsyncMock, return_value=launch_response),
+            patch(
+                "httpx.AsyncClient.get",
+                new_callable=AsyncMock,
+                side_effect=[status_response, nodes_response, httpx.ConnectError("connection refused"), job_502],
+            ),
+        ):
+            activity_config = build_activity_config(workflow_job_template_id=42)
+            result = await execute_aap_workflow_job_template_activity(activity_config, None)
+
+            assert result["output"]["artifacts"] == {"ok": 7}
+
+    @pytest.mark.asyncio
+    async def test_child_job_malformed_json_skips_that_nodes_artifacts(self, mock_activity_context: object) -> None:
+        """A child job record with an unparseable body is skipped without failing the activity."""
+        launch_response = create_http_response(200, {"id": 123, "url": "/api/v2/workflow_jobs/123/"})
+        status_response = create_workflow_workflow_job_status_response(workflow_job_id=123)
+        nodes_response = create_workflow_nodes_response(
+            [
+                {"id": 1, "related": {"job": "/api/v2/jobs/501/"}},
+                {"id": 2, "related": {"job": "/api/v2/jobs/502/"}},
+            ]
+        )
+        job_501_malformed = create_http_response(200, text="not json")
+        job_502 = create_job_record_response(502, {"ok": 7})
+
+        with (
+            patch("httpx.AsyncClient.post", new_callable=AsyncMock, return_value=launch_response),
+            patch(
+                "httpx.AsyncClient.get",
+                new_callable=AsyncMock,
+                side_effect=[status_response, nodes_response, job_501_malformed, job_502],
+            ),
+        ):
+            activity_config = build_activity_config(workflow_job_template_id=42)
+            result = await execute_aap_workflow_job_template_activity(activity_config, None)
+
+            assert result["output"]["workflow_job_status"] == "successful"
+            assert result["output"]["artifacts"] == {"ok": 7}
+
+    @pytest.mark.asyncio
+    async def test_node_with_non_numeric_summary_job_id_skipped(self, mock_activity_context: object) -> None:
+        """A node whose summary job ID is not numeric is skipped without failing the activity."""
+        launch_response = create_http_response(200, {"id": 123, "url": "/api/v2/workflow_jobs/123/"})
+        status_response = create_workflow_workflow_job_status_response(workflow_job_id=123)
+        nodes_response = create_workflow_nodes_response([{"id": 1, "summary_fields": {"job": {"id": "not-a-number"}}}])
+
+        with (
+            patch("httpx.AsyncClient.post", new_callable=AsyncMock, return_value=launch_response),
+            patch(
+                "httpx.AsyncClient.get",
+                new_callable=AsyncMock,
+                side_effect=[status_response, nodes_response],
+            ),
+        ):
+            activity_config = build_activity_config(workflow_job_template_id=42)
+            result = await execute_aap_workflow_job_template_activity(activity_config, None)
+
+            assert result["output"]["workflow_job_status"] == "successful"
+            assert result["output"]["artifacts"] == {}

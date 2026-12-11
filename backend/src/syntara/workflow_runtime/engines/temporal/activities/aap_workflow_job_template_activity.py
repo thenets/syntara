@@ -7,8 +7,9 @@ Reuses shared AAP utilities from aap_common.py.
 
 from __future__ import annotations
 
+import re
 import time
-from typing import Any, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn
 from uuid import UUID
 
 import httpx
@@ -41,9 +42,127 @@ from .aap_common import (
 from .common import HEARTBEAT_PARTIAL_OUTPUT_KEY, HEARTBEAT_STOP_MONITOR, is_retryable_http_status
 from .output_mapping import dump_output
 
+if TYPE_CHECKING:
+    from httpx._client import UseClientDefault
+
 logger = structlog.stdlib.get_logger(__name__)
 
 _NODE_TYPE = "aap_workflow_job_template"
+
+
+# Matches the job href a workflow node exposes, e.g. "/api/v2/jobs/501/" or
+# "/api/v2/workflow_jobs/501/". Captures the job type segment and the job ID.
+_NODE_JOB_HREF_PATTERN = re.compile(r"/(jobs|workflow_jobs)/(\d+)/?$")
+
+
+async def _fetch_node_job_artifacts(
+    client: httpx.AsyncClient,
+    node: dict[str, Any],
+    auth_headers: dict[str, str],
+    auth_param: httpx.BasicAuth | UseClientDefault,
+    base_url: str,
+) -> dict[str, Any]:
+    """Fetch the artifacts of the job a single workflow node spawned.
+
+    Falls back to an empty dict when the job cannot be resolved or fetched, so
+    one unreachable node does not discard the artifacts of the others.
+
+    Args:
+        client: HTTP client
+        node: Workflow node record from the workflow_nodes listing
+        auth_headers: Authentication headers
+        auth_param: Authentication parameter (BasicAuth or client default)
+        base_url: Base URL for AAP controller
+
+    Returns:
+        Artifacts dictionary of the node's spawned job (empty on failure)
+
+    """
+    related = node.get("related")
+    href = str(related.get("job") or "") if isinstance(related, dict) else ""
+    match = _NODE_JOB_HREF_PATTERN.search(href)
+    if match:
+        job_type, job_id = match.group(1), int(match.group(2))
+    else:
+        # Older controllers expose the spawned job only via summary fields.
+        summary_fields = node.get("summary_fields")
+        summary_job = summary_fields.get("job") if isinstance(summary_fields, dict) else None
+        raw_id = node.get("job")
+        if not isinstance(raw_id, int) and isinstance(summary_job, dict):
+            raw_id = summary_job.get("id")
+        if not raw_id:
+            return {}
+        try:
+            job_id = int(raw_id)
+        except (TypeError, ValueError):
+            # Malformed summary fields must not fail the whole workflow job.
+            return {}
+        job_type = "jobs"
+
+    job_url = f"{base_url}/api/controller/v2/{job_type}/{job_id}/"
+    try:
+        response = await client.get(job_url, headers=auth_headers, auth=auth_param)
+        response.raise_for_status()
+        job_record: Any = response.json()
+    except (httpx.HTTPError, ValueError) as e:
+        logger.warning("Failed to fetch workflow node job for artifacts", node_job_id=job_id, error=str(e))
+        return {}
+    logger.debug("Fetched workflow node job artifacts", node_job_id=job_id, node_job_type=job_type)
+
+    artifacts = job_record.get("artifacts") if isinstance(job_record, dict) else None
+    return artifacts if isinstance(artifacts, dict) else {}
+
+
+async def _collect_workflow_job_artifacts(
+    client: httpx.AsyncClient,
+    job_id: int,
+    auth_headers: dict[str, str],
+    basic_auth: httpx.BasicAuth | None,
+    base_url: str,
+) -> dict[str, Any]:
+    """Aggregate artifacts of all jobs spawned by a workflow job's nodes.
+
+    Workflow job records do not carry artifacts themselves; each workflow node
+    points at the individual job it spawned, and those records hold them. Falls
+    back to an empty dict when the workflow_nodes listing cannot be fetched, so
+    a completed workflow job is not reported as failed.
+
+    Args:
+        client: HTTP client
+        job_id: Workflow job ID
+        auth_headers: Authentication headers
+        basic_auth: Basic authentication object
+        base_url: Base URL for AAP controller
+
+    Returns:
+        Aggregated artifacts dictionary (empty on listing failure)
+
+    """
+    auth_param = basic_auth or httpx.USE_CLIENT_DEFAULT
+    nodes_url = f"{base_url}/api/controller/v2/workflow_jobs/{job_id}/workflow_nodes/"
+    try:
+        # Ask for a large page so workflows with more nodes than the
+        # controller's default page size are not truncated.
+        response = await client.get(
+            nodes_url,
+            params={"page_size": "200"},
+            headers=auth_headers,
+            auth=auth_param,
+        )
+        response.raise_for_status()
+        nodes_data: Any = response.json()
+    except (httpx.HTTPError, ValueError) as e:
+        logger.warning("Failed to fetch workflow job nodes for artifacts", workflow_job_id=job_id, error=str(e))
+        return {}
+    if not isinstance(nodes_data, dict):
+        logger.warning("Unexpected workflow job nodes payload shape", workflow_job_id=job_id)
+        return {}
+
+    artifacts: dict[str, Any] = {}
+    for node in nodes_data.get("results") or []:
+        if isinstance(node, dict):
+            artifacts.update(await _fetch_node_job_artifacts(client, node, auth_headers, auth_param, base_url))
+    return artifacts
 
 
 def _validate_config(input_config: dict[str, Any]) -> AAPWorkflowJobTemplateExecutorParameters:
@@ -381,11 +500,17 @@ async def execute_aap_workflow_job_template_activity(  # noqa: PLR0915
 
             final_status = job_data["status"]
             duration_ms = int((time.time() - start_time) * 1000)
+            # Workflow job records carry no artifacts; aggregate them from the
+            # jobs spawned by the workflow's nodes.
+            artifacts: dict[str, Any] = await _collect_workflow_job_artifacts(
+                client, job_id, auth_headers, basic_auth, base_url
+            )
+            artifacts = {**(job_data.get("artifacts") or {}), **artifacts}
             output = AAPWorkflowJobTemplateOutput(
                 workflow_job_id=job_id,
                 workflow_job_url=workflow_job_url,
                 workflow_job_status=final_status,
-                artifacts=job_data.get("artifacts", {}),
+                artifacts=artifacts,
                 created=job_data.get("created", ""),
                 started=job_data.get("started", ""),
                 finished=job_data.get("finished", ""),
@@ -417,7 +542,7 @@ async def execute_aap_workflow_job_template_activity(  # noqa: PLR0915
                 job_url=workflow_job_url,
                 final_status=final_status,
                 duration_ms=duration_ms,
-                artifacts=job_data.get("artifacts"),
+                artifacts=artifacts,
                 node_type=_NODE_TYPE,
                 actor_id=actor_id,
             )
