@@ -756,6 +756,151 @@ class TestPublishImplicitUnpublishEvent:
         )
 
 
+class TestPublishScheduledTriggerSyncRace:
+    """A slower earlier publish sync must not overwrite a newer publish's schedules.
+
+    The Temporal sync runs after the publish commit, outside the workflow
+    row lock, so two publishes can interleave: when the older publish's sync
+    finishes last it would leave the schedule running at the old cron while
+    the newer version is published. Publish must detect the newer publish
+    and re-sync its definition.
+    """
+
+    @staticmethod
+    def _scheduled_definition(name: str, cron: str) -> dict[str, Any]:
+        return {
+            "schema_version": "2.1.0",
+            "name": name,
+            "triggers": [
+                {
+                    "id": "sched_1",
+                    "type": "scheduled_trigger",
+                    "parameters": {"schedule_type": "cron", "cron": cron, "timezone": "UTC"},
+                },
+            ],
+            "nodes": [{"id": "n1", "type": "script_python", "parameters": {"code": "pass"}}],
+            "edges": [{"from": "sched_1", "to": "n1"}],
+        }
+
+    @staticmethod
+    def _version_mock(version: int, definition: dict[str, Any]) -> MagicMock:
+        mock = MagicMock()
+        mock.id = uuid4()
+        mock.version = version
+        mock.name = None
+        mock.change_description = None
+        mock.workflow_definition = definition
+        return mock
+
+    @staticmethod
+    def _workflow_mock(workflow_id: UUID, published_version_id: UUID | None) -> MagicMock:
+        mock = MagicMock()
+        mock.id = workflow_id
+        mock.is_builtin = False
+        mock.published_version_id = published_version_id
+        mock.name = "race-wf"
+        mock.project_id = uuid4()
+        return mock
+
+    @staticmethod
+    def _race_service(
+        *,
+        versions_by_id: dict[UUID, MagicMock],
+        published: dict[str, UUID | None],
+        commit_version_id: UUID,
+    ) -> WorkflowService:
+        """Build a WorkflowService whose session simulates the shared workflow row.
+
+        ``published`` stands in for the database row both publishes target:
+        each mock commit points it at the version that publish committed,
+        and every fresh read of ``published_version_id`` goes through it.
+        """
+        session = AsyncMock()
+        session.add = MagicMock()
+        exec_result = MagicMock()
+        exec_result.one_or_none = lambda: published["version_id"]
+        session.exec = AsyncMock(return_value=exec_result)
+        session.get = AsyncMock(side_effect=lambda _model, version_id: versions_by_id.get(version_id))
+
+        async def _commit() -> None:
+            published["version_id"] = commit_version_id
+
+        session.commit = AsyncMock(side_effect=_commit)
+        user = MagicMock()
+        user.id = uuid4()
+        service = WorkflowService.__new__(WorkflowService)
+        service.session = session
+        service.user = user
+        return service
+
+    @pytest.mark.asyncio
+    async def test_slow_earlier_sync_does_not_overwrite_newer_publish_schedule(self) -> None:
+        """Publish two versions concurrently; the surviving schedule must run the latest cron.
+
+        The first publish's Temporal sync is parked until the second publish
+        has fully finished, so without a guard its slower sync lands last and
+        overwrites the newer schedule. Temporal is mocked by recording the
+        cron each sync writes, in order — the last write is the surviving one.
+        """
+        workflow_id = uuid4()
+        old_cron = "0 9 * * *"
+        new_cron = "0 17 * * *"
+        old_version = self._version_mock(1, self._scheduled_definition("old-hours", old_cron))
+        new_version = self._version_mock(2, self._scheduled_definition("new-hours", new_cron))
+        versions_by_id = {old_version.id: old_version, new_version.id: new_version}
+        published: dict[str, UUID | None] = {"version_id": None}
+
+        workflow_a = self._workflow_mock(workflow_id, published_version_id=None)
+        workflow_b = self._workflow_mock(workflow_id, published_version_id=old_version.id)
+        service_a = self._race_service(
+            versions_by_id=versions_by_id, published=published, commit_version_id=old_version.id
+        )
+        service_b = self._race_service(
+            versions_by_id=versions_by_id, published=published, commit_version_id=new_version.id
+        )
+
+        temporal_writes: list[str] = []
+        sync_calls = {"slow": 0, "fast": 0}
+        slow_sync_started = asyncio.Event()
+        release_slow_sync = asyncio.Event()
+
+        async def _slow_sync(_workflow_id: UUID, definition: dict[str, Any]) -> None:
+            sync_calls["slow"] += 1
+            if sync_calls["slow"] == 1:
+                slow_sync_started.set()
+                await release_slow_sync.wait()
+            temporal_writes.append(definition["triggers"][0]["parameters"]["cron"])
+
+        async def _fast_sync(_workflow_id: UUID, definition: dict[str, Any]) -> None:
+            sync_calls["fast"] += 1
+            temporal_writes.append(definition["triggers"][0]["parameters"]["cron"])
+
+        with (
+            patch.object(service_a, "_get_workflow_for_update", new=AsyncMock(return_value=workflow_a)),
+            patch.object(service_a, "_get_version_or_none", new=AsyncMock(return_value=old_version)),
+            patch.object(service_a, "_flush_with_duplicate_check", new=AsyncMock()),
+            patch.object(service_a, "_sync_all_trigger_types", new=AsyncMock()),
+            patch.object(service_a, "_sync_scheduled_triggers", new=_slow_sync),
+            patch.object(service_b, "_get_workflow_for_update", new=AsyncMock(return_value=workflow_b)),
+            patch.object(service_b, "_get_version_or_none", new=AsyncMock(return_value=new_version)),
+            patch.object(service_b, "_flush_with_duplicate_check", new=AsyncMock()),
+            patch.object(service_b, "_sync_all_trigger_types", new=AsyncMock()),
+            patch.object(service_b, "_sync_scheduled_triggers", new=_fast_sync),
+            patch("syntara.workflows.services.workflow_service.AuditEventDispatcher"),
+            patch("syntara.workflows.services.workflow_service.WebhookTriggerService"),
+        ):
+            task_a = asyncio.create_task(service_a.publish_workflow_version(workflow_id, version=1))
+            await asyncio.wait_for(slow_sync_started.wait(), timeout=2.0)
+            # The first publish has committed and is parked inside its slow
+            # Temporal sync. Publish the newer version and let it finish.
+            await service_b.publish_workflow_version(workflow_id, version=2)
+            release_slow_sync.set()
+            await asyncio.wait_for(task_a, timeout=2.0)
+
+        assert temporal_writes == [new_cron, old_cron, new_cron]
+        assert sync_calls == {"slow": 2, "fast": 1}
+
+
 def _published_workflow_mock() -> tuple[UUID, MagicMock]:
     workflow_id = uuid4()
     mock_workflow = MagicMock()

@@ -91,6 +91,11 @@ logger = structlog.stdlib.get_logger(__name__)
 _pending_schedule_delete_tasks: set[asyncio.Task[None]] = set()
 _SCHEDULE_DELETE_TASK_PREFIX = "delete-scheduled-triggers-"
 
+# Bounds how often a post-publish schedule sync re-checks for a newer
+# publish. Each extra round only runs when another publish landed during
+# the previous sync, so the loop is idle in the common case.
+_PUBLISH_SYNC_MAX_ROUNDS = 3
+
 
 def _on_schedule_delete_done(task: asyncio.Task[None]) -> None:
     """Drop the strong ref and log failures the coroutine did not swallow."""
@@ -287,6 +292,54 @@ class WorkflowService(UserReferenceResolverMixin, BaseService):
             workflow_id=str(workflow_id),
             workflow_definition=workflow_definition,
         )
+
+    async def _sync_scheduled_triggers_after_publish(
+        self,
+        workflow_id: UUID,
+        published_version: WorkflowVersion,
+    ) -> None:
+        """Sync Temporal schedules for a newly published version, guarding the post-commit race.
+
+        The publish commit releases the workflow row lock before this sync
+        runs, so two publishes can interleave: an older, slower sync that
+        finishes after a newer publish's sync would overwrite the newer
+        schedules with stale ones. After each sync, re-read the published
+        version id; when it advanced while we synced, re-sync with the newer
+        version's definition. The check always follows the sync, so the last
+        Temporal write matches the latest published version — a publish that
+        commits after a check has its own sync still ahead of it, and a
+        publish that committed before a check triggers another round. The
+        schedule reconciliation worker remains the backstop for schedules
+        this bounded loop cannot align under a stream of publishes.
+        """
+        version = published_version
+        for _ in range(_PUBLISH_SYNC_MAX_ROUNDS):
+            await self._sync_scheduled_triggers(workflow_id, version.workflow_definition)
+            current_id = await self._current_published_version_id(workflow_id)
+            if current_id is None or current_id == version.id:
+                return
+            newer_version = await self.session.get(WorkflowVersion, current_id)
+            if newer_version is None:
+                return
+            version = newer_version
+        logger.warning(
+            "Scheduled trigger sync kept losing to newer publishes; leaving schedule reconciliation to align schedules",
+            workflow_id=str(workflow_id),
+        )
+
+    async def _current_published_version_id(self, workflow_id: UUID) -> UUID | None:
+        """Read the currently published version id with a fresh query.
+
+        Reloads the column rather than the cached workflow object: after a
+        commit the session still holds the row this request published, which
+        would hide a concurrent publish of a newer version.
+        """
+        result = await self.session.exec(
+            select(Workflow.published_version_id).filter(
+                Workflow.id == workflow_id,  # type: ignore[arg-type]
+            )
+        )
+        return result.one_or_none()
 
     @staticmethod
     def _schedule_trigger_deletion(workflow_id: UUID) -> asyncio.Task[None] | None:
@@ -1508,10 +1561,7 @@ class WorkflowService(UserReferenceResolverMixin, BaseService):
 
         warning: str = ""
         try:
-            await self._sync_scheduled_triggers(
-                workflow.id,
-                target_version.workflow_definition,
-            )
+            await self._sync_scheduled_triggers_after_publish(workflow.id, target_version)
         except ScheduledTriggerSyncError as exc:
             logger.warning(
                 "Scheduled trigger sync failed during publish",
