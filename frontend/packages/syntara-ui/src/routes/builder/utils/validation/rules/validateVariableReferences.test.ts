@@ -329,6 +329,38 @@ describe('validateVariableReferences', () => {
 
       expect(validateVariableReferences(activities, edges)).toEqual([])
     })
+
+    it("accepts ${loop.index} in a do_while loop node's own condition", () => {
+      const activities: Activity[] = [
+        makeActivity({
+          id: 'retry-loop',
+          type: ActivityTypeEnum.LOOP,
+          parameters: { type: 'do_while', condition: '${loop.index} < 2' },
+        }),
+        makeActivity({ id: 'body-1', type: 'script_python', parameters: { code: 'echo hi' } }),
+      ]
+      const edges: EdgeConnection[] = [
+        { id: 'e1', source: 'retry-loop', target: 'body-1', sourceHandle: EdgeHandleEnum.LOOP },
+        { id: 'e2', source: 'body-1', target: 'retry-loop', targetHandle: EdgeHandleEnum.END },
+      ]
+
+      expect(validateVariableReferences(activities, edges)).toEqual([])
+    })
+
+    it("still rejects loop scope in a for_each loop node's collection expression", () => {
+      const activities: Activity[] = [
+        makeActivity({
+          id: 'each-item',
+          type: ActivityTypeEnum.LOOP,
+          parameters: { type: 'for_each', items: '${loop.item}' },
+        }),
+      ]
+
+      const errors = validateVariableReferences(activities, [])
+      expect(errors).toHaveLength(1)
+      expect(errors[0].message).toContain('only available inside a loop body')
+      expect(errors[0].nodeId).toBe('each-item')
+    })
   })
 
   describe('edge cases', () => {

@@ -119,8 +119,15 @@ def check_template_expressions(
         element_id = element.get("id")
         expressions = _extract_element_expressions(element)
         in_loop_body = element_id in loop_body_map
+        # A do_while loop checks whether to iterate again after each pass, so
+        # its condition runs with the loop variables in scope even though the
+        # loop node is not one of its body nodes.
+        params = element.get("parameters", {})
+        own_condition_in_loop = (
+            element.get("type") == "loop" and isinstance(params, dict) and params.get("type") == "do_while"
+        )
 
-        for expr_body, _field_path in expressions:
+        for expr_body, field_path in expressions:
             scope = expr_body.split(".")[0]
 
             if scope in BUILTIN_SCOPES:
@@ -130,7 +137,7 @@ def check_template_expressions(
                 continue
 
             if scope == "loop":
-                if in_loop_body:
+                if in_loop_body or (own_condition_in_loop and field_path == "parameters.condition"):
                     continue
                 findings.append(
                     ValidationFinding(

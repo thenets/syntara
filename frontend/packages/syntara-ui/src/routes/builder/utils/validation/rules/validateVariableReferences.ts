@@ -172,6 +172,12 @@ type RefContext = {
   loopBodyIds: Set<string>
 }
 
+function isDoWhileLoopNode(activity: Activity): boolean {
+  if (activity.type !== ActivityTypeEnum.LOOP) return false
+  const params = activity.parameters as Record<string, unknown> | undefined
+  return params?.type === 'do_while'
+}
+
 function validateRef(ref: VariableReference, activity: Activity, ctx: RefContext): ValidationError | null {
   if (ref.namespace === 'trigger')
     return checkSchemaFieldReference({
@@ -183,6 +189,10 @@ function validateRef(ref: VariableReference, activity: Activity, ctx: RefContext
     })
   if (ref.namespace === 'loop') {
     if (ctx.loopBodyIds.has(activity.id)) return null
+    // A do_while loop checks whether to iterate again after each pass, so its
+    // condition runs with the loop variables in scope even though the loop
+    // node is not one of its body nodes.
+    if (isDoWhileLoopNode(activity)) return null
 
     return {
       id: `var-ref-loop-${activity.id}`,
