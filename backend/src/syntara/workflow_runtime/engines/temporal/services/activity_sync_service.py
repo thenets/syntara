@@ -326,8 +326,8 @@ class ActivitySyncService(
         Queries the database for executions in RUNNING or PAUSED status (e.g. an
         approval node left PAUSED awaiting a decision), checks each one's Temporal
         workflow status, and updates the DB for any that have already completed in
-        Temporal. Executions still running in Temporal are skipped to avoid
-        duplicate monitoring across workers.
+        Temporal. Executions whose workflow is still open get monitoring re-attached,
+        since the in-process monitor task died with the previous worker run.
         """
         try:
             async with self.session_factory() as session:
@@ -380,6 +380,12 @@ class ActivitySyncService(
         status_name = description.status.name.upper() if description.status else "UNKNOWN"
 
         if status_name not in self._TEMPORAL_TERMINAL_STATUSES:
+            # The workflow is still open in Temporal, but the monitoring task
+            # lives in the worker process: a mid-run restart killed it while
+            # the workflow kept running. Re-attach monitoring so the execution
+            # row keeps syncing; registration is idempotent per process, so a
+            # worker already monitoring this execution keeps a single task.
+            self.start_monitoring_execution(execution.id, execution.temporal_workflow_id)
             return "skipped"
 
         # Workflow completed in Temporal — fetch the close event and update DB
