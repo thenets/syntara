@@ -67,6 +67,15 @@ async def seed_audit_metadata(session: AsyncSession) -> None:
 
     logger.info("audit.setup.start", total_models=len(ALL_MODELS))
 
+    # Serialize overlapping seed runs: the delete-all/reinsert sequence below
+    # deadlocks if two seeders race on the same rows. The lock is held until
+    # the surrounding transaction commits or rolls back, so no explicit
+    # release is needed. Fixed key: any constant works as long as no other
+    # advisory-lock caller uses it.
+    await session.exec(  # type: ignore[call-overload]
+        text("SELECT pg_advisory_xact_lock(5832109744120001)")
+    )
+
     # Clean slate: delete all existing metadata and triggers
     # This ensures we don't have orphaned records for removed models
     await session.exec(text("DELETE FROM audit_table_metadata"))  # type: ignore[call-overload]
