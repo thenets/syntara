@@ -332,7 +332,12 @@ class GroupsService(UserReferenceResolverMixin, BaseService):
             )
         )
 
-        await self.session.delete(group)
+        # Bulk delete with a row-count check: a concurrent delete that removed
+        # the row first turns into a not-found error here instead of a second
+        # successful delete.
+        delete_result = await self.session.exec(delete(Group).where(col(Group.id) == group_id))
+        if delete_result.rowcount == 0:
+            raise GroupNotFoundError(group_id)
         await self.session.commit()
 
     # ========================================================================
@@ -423,13 +428,17 @@ class GroupsService(UserReferenceResolverMixin, BaseService):
         # Prevent removing the last enabled admin from the admins group
         await self._guard_last_admin_removal(group_id, exclude_user_id=user_id)
 
-        # Delete membership
-        await self.session.exec(
+        # Delete membership with a row-count check: a concurrent removal that
+        # took the row first turns into the same not-a-member error instead
+        # of a second successful removal with a duplicated event.
+        delete_result = await self.session.exec(
             delete(user_groups).where(
                 user_groups.c.user_id == user_id,
                 user_groups.c.group_id == group_id,
             )
         )
+        if delete_result.rowcount == 0:
+            raise UserNotInGroupError(user_id, group_id)
         await self.session.commit()
 
         AuditEventDispatcher.dispatch(

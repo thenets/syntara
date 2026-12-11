@@ -6,8 +6,9 @@ from uuid import UUID
 
 import structlog
 from sqlalchemy import Select, cast, text, type_coerce
+from sqlalchemy import delete as sa_delete
 from sqlalchemy.dialects.postgresql import JSONB
-from sqlmodel import select
+from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 from sqlmodel.sql._expression_select_cls import SelectOfScalar
 
@@ -456,10 +457,16 @@ class RoleService(BaseService):
         results = await self.session.exec(select(RoleAssignment).where(RoleAssignment.role_name == role.name))
         assignments = results.all()
         affected_count = len(assignments)
-        for row in assignments:
-            await self.session.delete(row)
 
-        await self.session.delete(role)
+        # Bulk delete with a row-count check: a concurrent delete that removed
+        # the row first turns into a not-found error here instead of a second
+        # successful delete with a duplicated lifecycle event.
+        delete_result = await self.session.exec(sa_delete(Role).where(col(Role.id) == role_id))
+        if delete_result.rowcount == 0:
+            msg = f"Role {role_id} not found"
+            raise RoleNotFoundError(msg)
+
+        await self.session.exec(sa_delete(RoleAssignment).where(col(RoleAssignment.role_name) == role.name))
         await self.session.commit()
 
         logger.info("Deleted role", role_id=str(role_id))

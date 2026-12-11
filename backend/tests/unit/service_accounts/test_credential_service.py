@@ -242,8 +242,17 @@ class TestDeleteCredential:
         mock_result.one_or_none.return_value = mock_cred
         mock_session.exec.return_value = mock_result
 
-        await service.delete_credential(uuid4(), service_account_id=uuid4())
-        mock_session.delete.assert_called_once_with(mock_cred)
+        cred_id, sa_id = uuid4(), uuid4()
+        await service.delete_credential(cred_id, service_account_id=sa_id)
+        # 2 exec calls: credential select, credential row bulk delete
+        exec_calls = mock_session.exec.call_args_list
+        assert len(exec_calls) == 2
+        delete_stmt = exec_calls[1][0][0]
+        assert "service_account_credentials" in str(delete_stmt)
+        delete_params = list(delete_stmt.compile().params.values())
+        assert cred_id in delete_params
+        assert sa_id in delete_params
+        mock_session.delete.assert_not_called()
         mock_session.commit.assert_called_once()
 
     @pytest.mark.asyncio

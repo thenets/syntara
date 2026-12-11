@@ -24,6 +24,7 @@ from syntara.auth.exceptions import (
     GroupNamesNotFoundError,
     PasswordOnFederatedUserError,
     UserEmailConflictError,
+    UserNotFoundError,
     UserUsernameConflictError,
 )
 from syntara.auth.passwords import hash_password
@@ -499,7 +500,12 @@ class UsersService(BaseService):
             )
         )
 
-        await self.session.delete(user)
+        # Bulk delete with a row-count check: a concurrent delete that removed
+        # the row first turns into a not-found error here instead of a second
+        # successful delete.
+        delete_result = await self.session.exec(sa_delete(User).where(col(User.id) == user_id))
+        if delete_result.rowcount == 0:
+            raise UserNotFoundError(user_id)
         await self.session.commit()
 
     @staticmethod
