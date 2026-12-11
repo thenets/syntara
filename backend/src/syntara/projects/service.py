@@ -5,7 +5,7 @@ from typing import Any
 from uuid import UUID
 
 import structlog
-from sqlalchemy import delete, update
+from sqlalchemy import ColumnElement, delete, update
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -18,6 +18,45 @@ from syntara.execution_plane.deletion import delete_execution_plane_work_items
 from syntara.projects.schemas import ProjectListResponse
 
 logger = structlog.stdlib.get_logger(__name__)
+
+
+def _linked_builtin_run_criterion(project_id: UUID) -> ColumnElement[bool]:
+    """Match Execution rows builtin workflows recorded on a project's behalf.
+
+    The builtin "Agent Execution" and "Document Conversion" workflows live in
+    the built-in project, so their runs carry the built-in project's id even
+    when they act on another project's resources: an agent run is linked
+    server-side from ``Invocation.agent_execution_id`` of the invocation it
+    executes, while a conversion run names its uploaded file in
+    ``input_data.file_id`` and is matched only within the built-in project, so
+    caller-supplied input on ordinary executions cannot widen the match.
+    """
+    from sqlalchemy import String, and_, cast, or_  # noqa: PLC0415
+
+    from syntara.agent_orchestrator.models.invocation import Invocation  # noqa: PLC0415
+    from syntara.authz.models.project import Project  # noqa: PLC0415
+    from syntara.files.models.file_metadata import FileMetadata  # noqa: PLC0415
+    from syntara.workflows.constants import BUILTIN_PROJECT_NAME  # noqa: PLC0415
+    from syntara.workflows.models.execution import Execution  # noqa: PLC0415
+
+    agent_runs = col(Execution.id).in_(
+        select(Invocation.agent_execution_id).where(
+            Invocation.project_id == project_id,
+            col(Invocation.agent_execution_id).isnot(None),
+        )
+    )
+    conversion_runs = and_(
+        col(Execution.project_id).in_(
+            select(Project.id).where(
+                Project.name == BUILTIN_PROJECT_NAME,
+                Project.is_builtin == True,  # noqa: E712
+            )
+        ),
+        col(Execution.input_data)["file_id"].astext.in_(
+            select(cast(FileMetadata.id, String)).where(FileMetadata.project_id == project_id)
+        ),
+    )
+    return or_(agent_runs, conversion_runs)
 
 
 class ProjectService(BaseService):
@@ -228,6 +267,11 @@ class ProjectService(BaseService):
         Deleting a project cascade-deletes all executions. Purging in-flight
         executions would orphan Temporal workflows, so we require the caller
         to cancel or wait for them first.
+
+        Runs that builtin workflows recorded under the built-in project on
+        behalf of this project's invocations or uploaded files are counted
+        through those links as well, because the project_id filter alone does
+        not see them.
         """
         from sqlalchemy import func  # noqa: PLC0415
 
@@ -243,6 +287,17 @@ class ProjectService(BaseService):
             )
         )
         active_count = result.one() or 0
+
+        linked_result = await self.session.exec(
+            select(func.count())
+            .select_from(Execution)
+            .where(
+                _linked_builtin_run_criterion(project_id),
+                col(Execution.status).not_in(TERMINAL_EXECUTION_STATUSES),
+            )
+        )
+        active_count += linked_result.one() or 0
+
         if active_count:
             raise ProjectHasActiveExecutionsError(project_id, active_count)
 
@@ -349,17 +404,24 @@ class ProjectService(BaseService):
             delete(ApprovalRequest).where(ApprovalRequest.project_id == project_id)  # type: ignore[arg-type]
         )
 
-        # 2. Invocations
+        # 2. Executions builtin workflows recorded under the built-in project
+        #    while running this project's invocations or files. They must go
+        #    before the invocation/file rows they are linked from, or completed
+        #    records survive the project; activity rows cascade via the
+        #    executions foreign key.
+        await self.session.exec(delete(Execution).where(_linked_builtin_run_criterion(project_id)))
+
+        # 3. Invocations
         await self.session.exec(
             delete(Invocation).where(Invocation.project_id == project_id)  # type: ignore[arg-type]
         )
 
-        # 3. Executions (must precede workflow deletion)
+        # 4. Executions (must precede workflow deletion)
         await self.session.exec(
             delete(Execution).where(Execution.project_id == project_id)  # type: ignore[arg-type]
         )
 
-        # 4. Workflows (clear published_version_id first to avoid self-ref FK,
+        # 5. Workflows (clear published_version_id first to avoid self-ref FK,
         #    delete webhook triggers, then versions before workflows — FK is RESTRICT, not CASCADE)
         await self.session.exec(
             update(Workflow)
@@ -375,7 +437,7 @@ class ProjectService(BaseService):
             delete(Workflow).where(Workflow.project_id == project_id)  # type: ignore[arg-type]
         )
 
-        # 5. Credentials + secrets
+        # 6. Credentials + secrets
         secret_ids_result = await self.session.exec(
             select(Credential.secret_id).where(
                 Credential.project_id == project_id,
@@ -391,38 +453,38 @@ class ProjectService(BaseService):
             await self.session.exec(delete(EncryptedSecret).where(col(EncryptedSecret.secret_id).in_(secret_ids)))
             await self.session.exec(delete(Secret).where(col(Secret.id).in_(secret_ids)))
 
-        # 6. File metadata
+        # 7. File metadata
         await self.session.exec(
             delete(FileMetadata).where(FileMetadata.project_id == project_id)  # type: ignore[arg-type]
         )
 
-        # 7. Integration project assignments (junction table)
+        # 8. Integration project assignments (junction table)
         await self.session.exec(
             delete(IntegrationProjectAssignment).where(IntegrationProjectAssignment.project_id == project_id)  # type: ignore[arg-type]
         )
 
-        # 8. Service account credentials (must precede service_accounts — FK has no CASCADE)
+        # 9. Service account credentials (must precede service_accounts — FK has no CASCADE)
         sa_ids_subq = select(ServiceAccount.id).where(ServiceAccount.project_id == project_id).scalar_subquery()
         await self.session.exec(
             delete(ServiceAccountCredential).where(col(ServiceAccountCredential.service_account_id).in_(sa_ids_subq))
         )
 
-        # 8b. Service accounts
+        # 9b. Service accounts
         await self.session.exec(
             delete(ServiceAccount).where(ServiceAccount.project_id == project_id)  # type: ignore[arg-type]
         )
 
-        # 9. Role assignments
+        # 10. Role assignments
         await self.session.exec(
             delete(RoleAssignment).where(RoleAssignment.project_id == project_id)  # type: ignore[arg-type]
         )
 
-        # 10. Custom roles
+        # 11. Custom roles
         await self.session.exec(
             delete(Role).where(Role.project_id == project_id)  # type: ignore[arg-type]
         )
 
-        # 11. Custom policies
+        # 12. Custom policies
         await self.session.exec(
             delete(Policy).where(Policy.project_id == project_id)  # type: ignore[arg-type]
         )
