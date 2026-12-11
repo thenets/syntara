@@ -5,16 +5,18 @@ foreign key constraint violations during approval creation.
 """
 
 from collections.abc import Awaitable, Callable
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID, uuid4
 
 import pytest
 from pydantic import ValidationError
+from sqlalchemy.exc import IntegrityError
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from syntara.approvals.exceptions import ApprovalAlreadyRequestedError
 from syntara.approvals.models import ActivitySummary, ApprovalCreateRequest, WorkflowContext
 from syntara.approvals.services.approval_service import ApprovalService
+from syntara.auth.passwords import hash_password
 from syntara.core.constants import FieldLimits
 from syntara.core.models import User
 
@@ -223,6 +225,62 @@ async def test_approval_already_requested_error_message(
     error = exc_info.value
     assert error.execution_id == execution_id
     assert error.approval_node_id == approval_node_id
+
+
+class _FakeUniqueViolationError(Exception):
+    """DBAPI-style driver error carrying a PostgreSQL error code."""
+
+    pgcode = "23505"
+
+
+@pytest.mark.asyncio
+@patch.object(ApprovalService, "_validate_execution_reference", new_callable=AsyncMock)
+@patch.object(ApprovalService, "_get_approval_request", new_callable=AsyncMock, return_value=None)
+async def test_create_unique_violation_at_flush_maps_to_already_requested(
+    mock_get: AsyncMock,
+    mock_validate: AsyncMock,
+) -> None:
+    """A unique violation raised at flush maps to the 409 already-requested error.
+
+    A concurrent create for the same execution/node can commit between the
+    existence check and this transaction's flush. The loser sees the unique
+    constraint violation at flush time, not commit time, and it must be
+    converted to ApprovalAlreadyRequestedError rather than a generic
+    integrity error.
+    """
+    execution_id = uuid4()
+    approval_node_id = "race_node"
+
+    orig = _FakeUniqueViolationError(
+        'duplicate key value violates unique constraint "uq_approval_request_execution_node_path"\n'
+        f"Key (execution_id, approval_node_id, loop_iteration_path)=({execution_id}, {approval_node_id}, ()) "
+        "already exists."
+    )
+    integrity_error = IntegrityError("INSERT INTO approval_request ...", {"exec": str(execution_id)}, orig)
+
+    session = MagicMock(spec=AsyncSession)
+    session.flush = AsyncMock(side_effect=integrity_error)
+    session.rollback = AsyncMock()
+
+    actor = User(
+        username="flush-race-actor",
+        email="flush-race-actor@example.com",
+        first_name="Flush",
+        last_name="Actor",
+        password_hash=hash_password("password123"),
+        is_enabled=True,
+    )
+    service = ApprovalService(session, actor)
+
+    request = _create_test_approval_request(execution_id, approval_node_id)
+
+    with pytest.raises(ApprovalAlreadyRequestedError) as exc_info:
+        await service.create(request)
+
+    error = exc_info.value
+    assert error.execution_id == execution_id
+    assert error.approval_node_id == approval_node_id
+    session.rollback.assert_awaited_once()
 
 
 def test_approval_create_prompt_rejects_over_max_length() -> None:
