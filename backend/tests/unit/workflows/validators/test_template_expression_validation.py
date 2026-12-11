@@ -76,6 +76,18 @@ def _loop_definition(
     return _base_definition(nodes=nodes, edges=edges)
 
 
+def test_do_while_condition_can_use_loop_scope() -> None:
+    """A do_while loop checks its condition between passes, with the loop variables in scope."""
+    body = [_script_node("body1")]
+    defn = _loop_definition(
+        body,
+        loop_params={"type": "do_while", "condition": "${loop.index} < 2"},
+    )
+    node_ids = {"t1", "loop_node", "body1", "converge_node"}
+    errors = check_template_expressions(defn, node_ids)
+    assert errors == []
+
+
 # ---------------------------------------------------------------------------
 # AC1: Unresolved activity reference
 # ---------------------------------------------------------------------------
@@ -371,6 +383,18 @@ class TestLoopVariables:
         node_ids = {"t1", "loop_node", "body1", "converge_node"}
         errors = check_template_expressions(defn, node_ids)
         assert errors == []
+
+    def test_for_each_collection_still_rejects_loop_scope(self) -> None:
+        body = [_script_node("body1")]
+        defn = _loop_definition(
+            body,
+            loop_params={"type": "for_each", "items": "${loop.item}"},
+        )
+        node_ids = {"t1", "loop_node", "body1", "converge_node"}
+        errors = check_template_expressions(defn, node_ids)
+        assert len(errors) == 1
+        assert "outside" in errors[0].message
+        assert errors[0].node_id == "loop_node"
 
     def test_bare_item_in_body_produces_error(self) -> None:
         body = [_script_node("body1", environment={"X": "${item}"})]
