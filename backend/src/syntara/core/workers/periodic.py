@@ -99,6 +99,8 @@ class PeriodicWorker:
         callback: Async work function called each cycle. Receives the
             session_factory (which may be ``None``) so it can open its own
             database sessions when needed. Its return value is ignored.
+            Exceptions it raises — including ``CancelledError`` — are logged
+            and do not stop the loop.
         cleanup_callback: Optional async function called during stop() for
             resource cleanup (e.g., flushing buffers).
         coordinate: Whether to acquire an advisory lock before running the
@@ -131,6 +133,7 @@ class PeriodicWorker:
         self._cleanup_callback = cleanup_callback
         self._coordinate = coordinate
         self._task: asyncio.Task[None] | None = None
+        self._stopping = False
         self._lock_key = derive_lock_key(name)
 
     def start(self) -> None:
@@ -141,6 +144,7 @@ class PeriodicWorker:
         """
         if self._task is not None and not self._task.done():
             return
+        self._stopping = False
         self._task = asyncio.create_task(self._run_loop())
         logger.info(
             "periodic_worker_started",
@@ -156,6 +160,7 @@ class PeriodicWorker:
         cleanup callback if one was provided. Cleanup errors are logged but
         do not prevent shutdown.
         """
+        self._stopping = True
         if self._task is None or self._task.done():
             self._task = None
             return
@@ -178,13 +183,29 @@ class PeriodicWorker:
         logger.info("periodic_worker_stopped", worker_name=self._name)
 
     async def _run_loop(self) -> None:
-        """Run the sleep-then-work loop until cancelled."""
+        """Run the sleep-then-work loop until stopped or cancelled.
+
+        A ``CancelledError`` raised by the callback itself is handled like
+        any other callback failure: it is logged and the loop continues with
+        the next cycle. Only a cancellation of the worker's own task — from
+        ``stop()`` or an external ``Task.cancel()`` — ends the loop.
+        """
         while True:
             try:
                 await asyncio.sleep(self._interval_seconds)
                 await self._execute_cycle()
             except asyncio.CancelledError:
-                raise
+                if self._stopping:
+                    raise
+                task = asyncio.current_task()
+                if task is not None and task.cancelling() > 0:
+                    # The worker's own task was cancelled from outside stop().
+                    raise
+                logger.warning(
+                    "periodic_worker_cycle_error",
+                    worker_name=self._name,
+                    exc_info=True,
+                )
             except Exception:  # noqa: BLE001
                 logger.warning(
                     "periodic_worker_cycle_error",

@@ -268,6 +268,73 @@ class TestPeriodicWorkerErrorResilience:
             f"Expected worker name 'error-log-test' in warning log: {warning_call}"
         )
 
+    @pytest.mark.asyncio
+    async def test_callback_cancelled_error_does_not_stop_loop(self) -> None:
+        """A CancelledError raised by the callback is logged; the loop continues."""
+        call_count = 0
+
+        async def cancelling_cb(_sf: object) -> None:
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                raise asyncio.CancelledError
+
+        worker = PeriodicWorker(
+            name="test-cancel-resilience",
+            interval_seconds=0.01,
+            session_factory=_mock_session_factory(),
+            callback=cancelling_cb,
+            coordinate=False,
+        )
+
+        with patch("syntara.core.workers.periodic.logger") as mock_logger:
+            worker.start()
+            await async_poll_for(
+                lambda: call_count >= 3,
+                description="loop to continue after a callback CancelledError",
+            )
+            await worker.stop()
+
+        warning_calls = [
+            call
+            for call in mock_logger.warning.call_args_list
+            if call.args and "periodic_worker_cycle_error" in str(call.args)
+        ]
+        assert warning_calls, (
+            f"Expected a warning when the callback raises CancelledError, got: {mock_logger.warning.call_args_list}"
+        )
+        assert "test-cancel-resilience" in str(warning_calls[0]), (
+            f"Expected worker name in warning log: {warning_calls[0]}"
+        )
+
+    @pytest.mark.asyncio
+    async def test_stop_ends_loop_when_callback_raises_cancelled_error(self) -> None:
+        """stop() ends the loop promptly even when the callback keeps raising CancelledError."""
+        call_count = 0
+
+        async def always_cancelling_cb(_sf: object) -> None:
+            nonlocal call_count
+            call_count += 1
+            raise asyncio.CancelledError
+
+        worker = PeriodicWorker(
+            name="test-cancel-stop",
+            interval_seconds=0.01,
+            session_factory=_mock_session_factory(),
+            callback=always_cancelling_cb,
+            coordinate=False,
+        )
+        worker.start()
+        await async_poll_for(
+            lambda: call_count >= 3,
+            description="loop to keep running despite callback CancelledError",
+        )
+        await asyncio.wait_for(worker.stop(), timeout=1.0)
+
+        count_at_stop = call_count
+        await asyncio.sleep(0.05)
+        assert call_count == count_at_stop, "Loop should not run after stop()"
+
 
 # =============================================================================
 # T005: Coordination tests (mocked advisory locks)
