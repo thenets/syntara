@@ -155,6 +155,81 @@ class TestParseISO8601Interval:
             parse_iso8601_interval("not-an-interval")
 
 
+class TestWholeDayIntervalWithTimezone:
+    """Whole-day durations (P1D/P7D/P1W) must honour the timezone.
+
+    ``ScheduleIntervalSpec`` counts fixed elapsed time and ignores
+    ``time_zone_name``, so a daily schedule anchored at 10:00Z would fire at
+    05:00 America/New_York before a daylight-saving transition and 06:00
+    after it. A calendar spec pinned to the start's local wall-clock time
+    keeps 05:00 local year-round.
+    """
+
+    async def test_daily_interval_with_timezone_keeps_local_wall_clock(self) -> None:
+        """P1D with tz becomes a calendar spec at the start's local time."""
+        spec = parse_iso8601_interval("R/2026-03-06T10:00:00Z/P1D", tz="America/New_York")
+        assert len(spec.calendars) == 1
+        assert len(spec.intervals) == 0
+        # 10:00Z is 05:00 EST on Mar 6, the day before the spring-forward;
+        # hour/minute are evaluated in the spec timezone, so the local time
+        # stays fixed across the transition instead of shifting by an hour.
+        assert spec.calendars[0].hour == [ScheduleRange(5)]
+        assert spec.calendars[0].minute == [ScheduleRange(0)]
+        # No day-of-month restriction: fires every day.
+        assert spec.calendars[0].day_of_month == (ScheduleRange(1, 31),)
+        assert spec.time_zone_name == "America/New_York"
+
+    async def test_weekly_interval_with_timezone_anchors_local_weekday(self) -> None:
+        """P7D with tz fires on the start's local weekday at local time."""
+        spec = parse_iso8601_interval("R/2026-03-06T10:00:00Z/P7D", tz="America/New_York")
+        assert len(spec.calendars) == 1
+        assert len(spec.intervals) == 0
+        # 2026-03-06 is a Friday; Temporal counts day-of-week from 0 = Sunday.
+        assert spec.calendars[0].day_of_week == [ScheduleRange(5)]
+        assert spec.calendars[0].hour == [ScheduleRange(5)]
+        assert spec.calendars[0].minute == [ScheduleRange(0)]
+
+    async def test_p1w_and_p7d_match_with_timezone(self) -> None:
+        """P1W and P7D describe the same weekly schedule."""
+        spec_w = parse_iso8601_interval("R/2026-03-06T10:00:00Z/P1W", tz="America/New_York")
+        spec_d = parse_iso8601_interval("R/2026-03-06T10:00:00Z/P7D", tz="America/New_York")
+        assert spec_w == spec_d
+        assert len(spec_w.calendars) == 1
+
+    async def test_pt24h_with_timezone_stays_elapsed_interval(self) -> None:
+        """PT24H is fixed elapsed time: no calendar conversion even with tz."""
+        spec = parse_iso8601_interval("R/2026-03-06T10:00:00Z/PT24H", tz="America/New_York")
+        assert len(spec.intervals) == 1
+        assert spec.intervals[0].every == timedelta(days=1)
+        assert len(spec.calendars) == 0
+        assert spec.time_zone_name == "America/New_York"
+
+    async def test_p1d_and_pt24h_differ_with_timezone(self) -> None:
+        """P1D anchors to local wall-clock time; PT24H stays elapsed time."""
+        daily = parse_iso8601_interval("R/2026-03-06T10:00:00Z/P1D", tz="America/New_York")
+        elapsed = parse_iso8601_interval("R/2026-03-06T10:00:00Z/PT24H", tz="America/New_York")
+        assert len(daily.calendars) == 1
+        assert len(elapsed.calendars) == 0
+        assert len(elapsed.intervals) == 1
+
+    async def test_daily_interval_without_timezone_stays_interval(self) -> None:
+        """Without a timezone the default is UTC (no DST), so elapsed intervals stay exact."""
+        spec = parse_iso8601_interval("R/2026-03-06T10:00:00Z/P1D")
+        assert len(spec.intervals) == 1
+        assert spec.intervals[0].every == timedelta(days=1)
+        assert len(spec.calendars) == 0
+
+    async def test_daily_calendar_spec_keeps_start_and_end(self) -> None:
+        """start_at/end_at survive the whole-day calendar conversion."""
+        spec = parse_iso8601_interval(
+            "R/2026-03-06T10:00:00Z/P1D/2026-12-31T23:59:59Z",
+            tz="America/New_York",
+        )
+        assert len(spec.calendars) == 1
+        assert spec.end_at == datetime(2026, 12, 31, 23, 59, 59, tzinfo=UTC)
+        assert spec.start_at == datetime(2026, 3, 6, 10, 0, 0, tzinfo=UTC)
+
+
 class TestParseCronToSpec:
     """Tests for cron expression to ScheduleSpec conversion."""
 
