@@ -3,7 +3,7 @@
 import asyncio
 import json
 from collections.abc import AsyncIterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import AsyncMock, Mock, call, patch
 from uuid import UUID, uuid4
@@ -5100,6 +5100,54 @@ class TestUpdateNonTerminalActivitiesOnCancel:
         assert len(updated) == 2
         assert all(a.status == ActivityStatus.SKIPPED for a, _ in updated)
 
+    def test_started_at_after_cancelled_at_is_clamped(self) -> None:
+        """A start stamped later than the close-event time is clamped to it.
+
+        The describe probe stamps a synthetic start from this host's clock, which
+        can run ahead of the Temporal event timestamps. Persisting that start
+        next to a completion time taken from the cancel event would violate the
+        activity row's timestamp-ordering constraint and abort the terminal
+        write, leaving the monitor dead and the execution stuck mid-state.
+        """
+        mock_client = Mock()
+        mock_session_factory = Mock()
+        service = ActivitySyncService(mock_client, mock_session_factory)
+
+        execution_id = uuid4()
+        cancelled_at = datetime(2026, 1, 1, 0, 0, 3, tzinfo=UTC)
+        skewed_started_at = datetime(2026, 1, 1, 0, 0, 5, tzinfo=UTC)
+
+        execution = Execution(
+            id=execution_id,
+            workflow_id=uuid4(),
+            workflow_version_id=uuid4(),
+            temporal_workflow_id=f"workflow-{execution_id}",
+            status=ExecutionStatus.CANCELLED,
+            created_by=uuid4(),
+            input_data={},
+            labels={},
+            project_id=uuid4(),
+        )
+
+        running_activity = ActivityExecution(
+            id=uuid4(),
+            execution_id=execution_id,
+            activity_name="running_activity",
+            node_type="script_python",
+            temporal_activity_id="temporal-running",
+            status=ActivityStatus.RUNNING,
+            started_at=skewed_started_at,
+        )
+
+        execution.activities = [running_activity]
+
+        updated = service._update_non_terminal_activities_on_cancel(execution, cancelled_at)
+
+        assert len(updated) == 1
+        assert running_activity.status == ActivityStatus.CANCELLED
+        assert running_activity.completed_at == cancelled_at
+        assert running_activity.started_at == cancelled_at
+
 
 class TestFinalizeNonTerminalActivities:
     """Tests for _finalize_non_terminal_activities."""
@@ -5109,6 +5157,7 @@ class TestFinalizeNonTerminalActivities:
         pending_activity = Mock()
         pending_activity.status = ActivityStatus.PENDING
         pending_activity.activity_name = "task-1"
+        pending_activity.started_at = None
         completed_activity = Mock()
         completed_activity.status = ActivityStatus.COMPLETED
         execution.activities = [pending_activity, completed_activity]
@@ -5124,6 +5173,7 @@ class TestFinalizeNonTerminalActivities:
         running_activity = Mock()
         running_activity.status = ActivityStatus.RUNNING
         running_activity.activity_name = "task-1"
+        running_activity.started_at = None
         execution.activities = [running_activity]
 
         ActivitySyncService._finalize_non_terminal_activities(execution, uuid4())
@@ -5154,9 +5204,11 @@ class TestFinalizeNonTerminalActivities:
         loop_activity = Mock()
         loop_activity.status = ActivityStatus.RUNNING
         loop_activity.activity_name = "loop-1"
+        loop_activity.started_at = None
         pending_activity = Mock()
         pending_activity.status = ActivityStatus.PENDING
         pending_activity.activity_name = "task-2"
+        pending_activity.started_at = None
         execution.activities = [loop_activity, pending_activity]
 
         failed_node_map = {"loop-1": "Loop loop-1 exceeded max_iterations (3)"}
@@ -5173,6 +5225,7 @@ class TestFinalizeNonTerminalActivities:
         iter_activity = Mock()
         iter_activity.status = ActivityStatus.RUNNING
         iter_activity.activity_name = "loop-1#iter-2"
+        iter_activity.started_at = None
         execution.activities = [iter_activity]
 
         failed_node_map = {"loop-1": "Loop loop-1 exceeded max_iterations (3)"}
@@ -5180,6 +5233,73 @@ class TestFinalizeNonTerminalActivities:
 
         assert iter_activity.status == ActivityStatus.FAILED
         assert iter_activity.error_details == "Loop loop-1 exceeded max_iterations (3)"
+
+    def test_started_at_after_finalize_time_is_clamped(self) -> None:
+        """A start stamped later than the finalize time is clamped to it.
+
+        The stored start can carry a clock-skewed stamp from a previous monitor
+        process. Finalizing with a completion time that predates it would
+        violate the activity row's timestamp-ordering constraint and abort the
+        terminal write.
+        """
+        execution = Mock(spec=Execution)
+        finalize_before = datetime.now(UTC)
+        pending_activity = Mock()
+        pending_activity.status = ActivityStatus.PENDING
+        pending_activity.activity_name = "task-1"
+        pending_activity.started_at = finalize_before + timedelta(days=1)
+        execution.activities = [pending_activity]
+
+        ActivitySyncService._finalize_non_terminal_activities(execution, uuid4())
+
+        assert pending_activity.status == ActivityStatus.SKIPPED
+        assert pending_activity.completed_at is not None
+        assert pending_activity.started_at == pending_activity.completed_at
+        assert pending_activity.completed_at <= datetime.now(UTC)
+
+
+class TestTerminalWriteClampsClockSkewedStart:
+    """A terminal activity write must never persist a start after its completion.
+
+    The describe probe records a synthetic start from this host's clock while
+    the completion timestamp comes from the Temporal event. When the clocks
+    disagree, the row would break its ordering constraint and the database
+    would reject the whole sync transaction.
+    """
+
+    def test_terminal_write_clamps_started_at_after_completed_at(self) -> None:
+        """A started_at later than completed_at is clamped down to completed_at."""
+        completed_at = datetime(2026, 1, 1, 0, 0, 3, tzinfo=UTC)
+        skewed_started_at = datetime(2026, 1, 1, 0, 0, 5, tzinfo=UTC)
+        existing = Mock(spec=ActivityExecution)
+        existing.status = ActivityStatus.RUNNING
+        existing.started_at = skewed_started_at
+        existing.completed_at = None
+        existing.error_details = None
+        existing.retry_count = 0
+        existing.output_data = None
+        existing.iteration = None
+        existing.temporal_activity_id = "temporal-task"
+        existing.updated_at = None
+
+        ActivitySyncService._update_activity_record(
+            existing,
+            {
+                "status": ActivityStatus.CANCELLED,
+                "started_at": skewed_started_at,
+                "completed_at": completed_at,
+                "error_details": "Activity was canceled",
+                "retry_count": 0,
+                "temporal_activity_id": "temporal-task",
+            },
+            {},
+            None,
+            None,
+        )
+
+        assert existing.status == ActivityStatus.CANCELLED
+        assert existing.completed_at == completed_at
+        assert existing.started_at == completed_at
 
 
 class TestInitializeMonitoringWorkflowLookup:

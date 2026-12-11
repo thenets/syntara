@@ -241,6 +241,16 @@ class ActivityExecutionSyncMixin:
         else:
             existing.started_at = activity_data["started_at"]
         existing.completed_at = activity_data["completed_at"]
+        # A start observed via describe() is stamped from this host's clock,
+        # which can run ahead of the event timestamps. Clamp it so the row's
+        # timestamp-ordering constraint (completed_at >= started_at) stays
+        # satisfiable and the terminal write is not rejected.
+        if (
+            existing.started_at is not None
+            and existing.completed_at is not None
+            and existing.started_at > existing.completed_at
+        ):
+            existing.started_at = existing.completed_at
         existing.input_data = input_data or {}
         existing.output_data = output_data
         if control_data is not None:

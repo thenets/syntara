@@ -526,6 +526,11 @@ class ActivityNodeSyncMixin:
                 base_name = activity.activity_name.split(_COMPOSITE_ITER_SEP)[0]
                 activity.status = target_status
                 activity.completed_at = now
+                # The stored start can carry a clock-skewed stamp from a monitor
+                # on another host; clamp it so the row's timestamp-ordering
+                # constraint (completed_at >= started_at) stays satisfiable.
+                if activity.started_at is not None and activity.started_at > now:
+                    activity.started_at = now
                 if error_map is not None:
                     activity.error_details = error_map.get(base_name)
                 if input_data is not None:

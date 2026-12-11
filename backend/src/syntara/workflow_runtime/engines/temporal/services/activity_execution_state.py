@@ -243,6 +243,11 @@ class ActivityExecutionStateMixin:
                 else:
                     activity.status = ActivityStatus.SKIPPED
                 activity.completed_at = now
+                # The stored start can carry a clock-skewed stamp from a monitor
+                # on another host; clamp it so the row's timestamp-ordering
+                # constraint (completed_at >= started_at) stays satisfiable.
+                if activity.started_at is not None and activity.started_at > now:
+                    activity.started_at = now
                 activity.updated_at = now
                 finalized_count += 1
         if finalized_count:
@@ -446,6 +451,12 @@ class ActivityExecutionStateMixin:
                     activity.error_details = "Workflow was cancelled"
                     cancelled_count += 1
                 activity.completed_at = cancelled_at
+                # A start observed via describe() is stamped from this host's
+                # clock, which can postdate the close event. Clamp it so the
+                # row's timestamp-ordering constraint (completed_at >= started_at)
+                # stays satisfiable and the terminal write is not rejected.
+                if activity.started_at is not None and activity.started_at > cancelled_at:
+                    activity.started_at = cancelled_at
                 activity.updated_at = datetime.now(UTC)
                 updated_activities.append((activity, old_values))
 
