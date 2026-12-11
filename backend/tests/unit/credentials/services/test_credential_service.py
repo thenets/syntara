@@ -8,6 +8,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
     from contextlib import AbstractContextManager
+
+    from sqlalchemy.sql import Select
 from uuid import uuid4
 
 import pytest
@@ -830,6 +832,14 @@ class TestIsManagementCredentialFkViolation:
 
 
 _real_get_integration_counts = CredentialService.get_integration_counts
+_real_get_workflow_counts = CredentialService.get_workflow_counts
+
+
+def _compile_sql(stmt: Select) -> str:
+    """Compile a select statement with the PostgreSQL dialect (JSONB functions require it)."""
+    from sqlalchemy.dialects import postgresql
+
+    return str(stmt.compile(dialect=postgresql.dialect()))
 
 
 class TestGetIntegrationCounts:
@@ -913,6 +923,58 @@ class TestGetIntegrationCounts:
         result = await _real_get_integration_counts(service, [uuid4()])
 
         assert result == {}
+
+
+class TestWorkflowUsageCoversPublishedVersions:
+    """Usage counts and the used-by listing must cover a workflow's published version.
+
+    A credential referenced only by the still-published older version of a
+    workflow (not by its newer draft) is in use: the count, the workflow
+    listing and the delete audit event must all reflect that.
+    """
+
+    @pytest.mark.asyncio
+    async def test_workflow_counts_cover_published_and_latest_versions(
+        self,
+        mock_session: MagicMock,
+        mock_user: MagicMock,
+        mock_secret_service: MagicMock,
+    ) -> None:
+        mock_result = MagicMock()
+        mock_result.one_or_none.return_value = None
+        mock_session.exec = AsyncMock(return_value=mock_result)
+
+        service = CredentialService(mock_session, mock_user, mock_secret_service)
+        result = await _real_get_workflow_counts(service, [uuid4()])
+
+        assert result is not None
+        sql = _compile_sql(mock_session.exec.await_args.args[0]).lower()
+        # The published version is what actually runs, so it must be inspected too.
+        assert "published_version_id" in sql
+        # The latest draft version must still be inspected.
+        assert "max(" in sql
+        # A workflow counts once even when both its latest and published versions match.
+        assert "count(distinct" in sql
+
+    @pytest.mark.asyncio
+    async def test_workflow_listing_covers_published_and_latest_versions(
+        self,
+        mock_session: MagicMock,
+        mock_user: MagicMock,
+        mock_secret_service: MagicMock,
+    ) -> None:
+        mock_result = MagicMock()
+        mock_result.all.return_value = []
+        mock_session.exec = AsyncMock(return_value=mock_result)
+
+        service = CredentialService(mock_session, mock_user, mock_secret_service)
+        await service._query_workflows_by_credential_ids([uuid4()])
+
+        sql = _compile_sql(mock_session.exec.await_args.args[0]).lower()
+        assert "published_version_id" in sql
+        assert "max(" in sql
+        # Each workflow may match via two versions; it must still be listed once.
+        assert "group by" in sql
 
 
 class TestIntegrationCountPopulation:
