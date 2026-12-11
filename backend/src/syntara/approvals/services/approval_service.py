@@ -467,28 +467,33 @@ class ApprovalService(UserReferenceResolverMixin, BaseService):
             temporal_activity_id=request.temporal_activity_id or request.approval_node_id,
         )
 
-        self.session.add(approval)
-        await self.session.flush()  # Flush to get approval.id for junction tables
-
-        # Populate approver user junction table
-        # SECURITY: FK constraints validate UUIDs at database level. Invalid user_id raises
-        # IntegrityError, which is caught below and mapped to ValueError (400). This indicates
-        # a programming error (passing non-existent UUIDs), not normal user input. Approver
-        # resolution happens upstream in the workflow engine, ensuring only valid UUIDs reach
-        # this point under normal operation.
-        if request.approver_user_ids:
-            self.session.add_all(
-                ApprovalApproverUser(approval_id=approval.id, user_id=user_id) for user_id in request.approver_user_ids
-            )
-
-        # Populate approver group junction table
-        if request.approver_group_ids:
-            self.session.add_all(
-                ApprovalApproverGroup(approval_id=approval.id, group_id=group_id)
-                for group_id in request.approver_group_ids
-            )
-
         try:
+            self.session.add(approval)
+            # The flush can hit the unique constraint too: a concurrent create may
+            # commit between the existence check above and this INSERT. It must go
+            # through the same mapping below so the loser of the race still gets
+            # the dedicated "already requested" error instead of a generic one.
+            await self.session.flush()  # Flush to get approval.id for junction tables
+
+            # Populate approver user junction table
+            # FK constraints validate UUIDs at the database level: an invalid user_id raises
+            # IntegrityError, which is caught below and mapped to ValueError (400). That
+            # indicates a programming error (passing non-existent UUIDs), not normal user
+            # input. Approver resolution happens upstream in the workflow engine, so only
+            # valid UUIDs reach this point under normal operation.
+            if request.approver_user_ids:
+                self.session.add_all(
+                    ApprovalApproverUser(approval_id=approval.id, user_id=user_id)
+                    for user_id in request.approver_user_ids
+                )
+
+            # Populate approver group junction table
+            if request.approver_group_ids:
+                self.session.add_all(
+                    ApprovalApproverGroup(approval_id=approval.id, group_id=group_id)
+                    for group_id in request.approver_group_ids
+                )
+
             await self.session.commit()
         except IntegrityError as e:
             await self.session.rollback()
