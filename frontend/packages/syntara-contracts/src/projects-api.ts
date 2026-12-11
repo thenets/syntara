@@ -2087,7 +2087,7 @@ export interface operations {
       header?: never
       path: {
         /** @description Project UUID */
-        project_id: string | null
+        project_id: components['parameters']['projectIdParam']
       }
       cookie?: never
     }
@@ -2308,7 +2308,7 @@ export interface operations {
       header?: never
       path: {
         /** @description Project UUID */
-        project_id: string | null
+        project_id: components['parameters']['projectIdParam']
       }
       cookie?: never
     }

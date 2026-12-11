@@ -8,6 +8,7 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import Depends, Path, Query, Request, status
+from sqlmodel import Field
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from syntara.approvals.models.approval_request import ApprovalListResponse
@@ -28,11 +29,9 @@ from syntara.authz.role_assignment_router import (
     _redact_project_names,
 )
 from syntara.authz.schemas import (
-    PolicyListParams,
     PolicyListResponse,
     PolicyRead,
     PolicyUpdate,
-    RoleListParams,
     RoleListResponse,
     RoleRead,
     RoleUpdate,
@@ -42,6 +41,7 @@ from syntara.authz.services.role_assignment_service import RoleAssignmentService
 from syntara.authz.services.role_service import RoleService
 from syntara.core.database.session import get_db
 from syntara.core.models import User
+from syntara.core.models.base import BaseListParams
 from syntara.core.syntara_router import NO_PERMISSION, SyntaraRouter
 from syntara.credentials.exceptions import CredentialNotFoundError
 from syntara.credentials.models import (
@@ -488,6 +488,24 @@ async def delete_project_role_assignment(
     await service.revoke(assignment_id, project_id=project_id)
 
 
+class ProjectRoleListParams(BaseListParams):
+    """Query parameters for listing roles under a project (project_id comes from URL)."""
+
+    name: str | None = Field(default=None, description="Filter by role name")
+    is_builtin: bool | None = Field(default=None, description="Filter by builtin status")
+    scope: str | None = Field(default=None, description="Filter by scope")
+    policy_name: str | None = Field(default=None, description="Filter by policy name")
+
+
+class ProjectPolicyListParams(BaseListParams):
+    """Query parameters for listing policies under a project (project_id comes from URL)."""
+
+    name: str | None = Field(default=None, description="Filter by policy name")
+    is_builtin: bool | None = Field(default=None, description="Filter by builtin status")
+    project_eligible: bool | None = Field(default=None, description="Filter by project eligibility")
+    scope: str | None = Field(default=None, description="Filter by scope")
+
+
 # ============================================================================
 # Project-scoped Roles (CRUD)
 # ============================================================================
@@ -526,7 +544,7 @@ async def create_project_role(
 async def list_project_roles(
     project_id: Annotated[UUID, Path(description="Project UUID")],
     request: Request,
-    params: Annotated[RoleListParams, Depends()],
+    params: Annotated[ProjectRoleListParams, Depends()],
     service: Annotated[RoleService, Depends(get_role_service)],
 ) -> RoleListResponse:
     """List roles visible within this project.
@@ -683,7 +701,7 @@ async def create_project_policy(
 async def list_project_policies(
     project_id: Annotated[UUID, Path(description="Project UUID")],
     request: Request,
-    params: Annotated[PolicyListParams, Depends()],
+    params: Annotated[ProjectPolicyListParams, Depends()],
     service: Annotated[PolicyService, Depends(get_policy_service)],
 ) -> PolicyListResponse:
     """List policies visible within this project.

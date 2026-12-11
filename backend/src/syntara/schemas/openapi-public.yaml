@@ -14370,10 +14370,8 @@ paths:
           in: path
           required: true
           schema:
-            anyOf:
-              - format: uuid
-                type: string
-              - type: 'null'
+            type: string
+            format: uuid
             title: Project Id
           description: Project UUID
         - name: limit
@@ -15250,10 +15248,8 @@ paths:
           in: path
           required: true
           schema:
-            anyOf:
-              - format: uuid
-                type: string
-              - type: 'null'
+            type: string
+            format: uuid
             title: Project Id
           description: Project UUID
         - name: limit
