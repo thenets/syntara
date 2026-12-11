@@ -206,6 +206,105 @@ class TestIsUnreachableWithFailedNodes:
         assert wf._is_unreachable("trigger", graph) is False
 
 
+def _make_cof_converge_graph() -> WorkflowGraph:
+    r"""Build a graph with a continue-on-failure branch converging with a live one.
+
+    trigger -> A (fails with continue_on_failure) -> B (successor) -> K -> T
+    trigger -> C (sibling branch) ------------------------------------> K
+
+    K is a converge node with strategy "all"; T is the tail node.
+    """
+    backend = InMemoryGraphBackend()
+    backend.add_node("trigger", {"id": "trigger", "type": "manual_trigger", "parameters": {}})
+    backend.add_node("A", {"id": "A", "type": "action", "parameters": {}})
+    backend.add_node("B", {"id": "B", "type": "action", "parameters": {}})
+    backend.add_node("C", {"id": "C", "type": "action", "parameters": {}})
+    backend.add_node("K", {"id": "K", "type": "converge", "parameters": {"strategy": "all"}})
+    backend.add_node("T", {"id": "T", "type": "action", "parameters": {}})
+
+    backend.add_edge("trigger", "A", None)
+    backend.add_edge("trigger", "C", None)
+    backend.add_edge("A", "B", None)
+    backend.add_edge("B", "K", None)
+    backend.add_edge("C", "K", None)
+    backend.add_edge("K", "T", None)
+
+    return WorkflowGraph(backend)
+
+
+class TestIsUnreachableWithContinueOnFailure:
+    """A continue-on-failure node is a passable path, not a blocked one."""
+
+    def test_successor_of_cof_failed_node_is_reachable(self) -> None:
+        """B, the successor of a CoF-failed node A, must not be unreachable."""
+        wf = _make_workflow(failed_nodes={"A": "RuntimeError: boom"})
+        wf._cof_failed_nodes.add("A")
+        wf.resolver.set_namespace("A", {"status": "failed", "error": "RuntimeError: boom"})
+        graph = _make_cof_converge_graph()
+
+        assert wf._is_unreachable("B", graph) is False
+        assert "B" not in wf.skipped_nodes
+
+    def test_pending_successor_of_cof_failed_node_is_not_marked_skipped(self) -> None:
+        """A still-running successor of a CoF-failed node counts as pending, not skipped."""
+        wf = _make_workflow(failed_nodes={"A": "RuntimeError: boom"})
+        wf._cof_failed_nodes.add("A")
+        wf.resolver.set_namespace("trigger", {"data": "trigger_output"})
+        wf.resolver.set_namespace("A", {"status": "failed", "error": "RuntimeError: boom"})
+        # C already completed, B still running (no namespace yet)
+        wf.resolver.set_namespace("C", {"status": "completed"})
+        graph = _make_cof_converge_graph()
+
+        assert wf._evaluate_predecessor("B", graph) is False
+        assert "B" not in wf.skipped_nodes
+
+    def test_converge_waits_for_pending_successor_of_cof_failed_node(self) -> None:
+        """A strategy-'all' converge must wait for the CoF branch's pending successor."""
+        wf = _make_workflow(failed_nodes={"A": "RuntimeError: boom"})
+        wf._cof_failed_nodes.add("A")
+        wf.resolver.set_namespace("trigger", {"data": "trigger_output"})
+        wf.resolver.set_namespace("A", {"status": "failed", "error": "RuntimeError: boom"})
+        # C already completed, B still running (no namespace yet)
+        wf.resolver.set_namespace("C", {"status": "completed"})
+        graph = _make_cof_converge_graph()
+
+        assert wf._are_predecessors_complete("K", graph) is False
+
+    def test_completed_node_reaches_target_through_cof_failed_node(self) -> None:
+        """A completed predecessor's forward path through a CoF-failed node is passable.
+
+        Graph: trigger -> X -> A(CoF-failed) -> B. X completed, A failed with
+        continue_on_failure, B pending. B is reachable via X only if A is not
+        part of the blocked set used by the forward-path check.
+        """
+        backend = InMemoryGraphBackend()
+        backend.add_node("trigger", {"id": "trigger", "type": "manual_trigger", "parameters": {}})
+        backend.add_node("X", {"id": "X", "type": "action", "parameters": {}})
+        backend.add_node("A", {"id": "A", "type": "action", "parameters": {}})
+        backend.add_node("B", {"id": "B", "type": "action", "parameters": {}})
+        backend.add_edge("trigger", "X", None)
+        backend.add_edge("X", "A", None)
+        backend.add_edge("A", "B", None)
+        graph = WorkflowGraph(backend)
+
+        wf = _make_workflow(failed_nodes={"A": "RuntimeError: boom"})
+        wf._cof_failed_nodes.add("A")
+        wf.resolver.set_namespace("trigger", {"data": "trigger_output"})
+        wf.resolver.set_namespace("X", {"status": "completed"})
+        wf.resolver.set_namespace("A", {"status": "failed", "error": "RuntimeError: boom"})
+
+        assert wf._is_unreachable("B", graph) is False
+
+    def test_cof_failure_does_not_unblock_plain_failed_predecessor(self) -> None:
+        """The exemption applies only to CoF-failed nodes; plain failures stay blocked."""
+        wf = _make_workflow(failed_nodes={"A": "RuntimeError: boom"})
+        wf._cof_failed_nodes.add("unrelated_node")
+        wf.resolver.set_namespace("A", {"status": "failed", "error": "RuntimeError: boom"})
+        graph = _make_cof_converge_graph()
+
+        assert wf._is_unreachable("B", graph) is True
+
+
 class TestMarkDownstreamAsSkipped:
     """Verify _mark_downstream_as_skipped propagates through failed nodes."""
 
