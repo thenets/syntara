@@ -267,20 +267,27 @@ class SettingsService(BaseService):
         try:
             fetched: dict[str, RuntimeSetting] = {}
             snapshots: dict[str, RuntimeSettingRead] = {}
-            for item in updates:
+            # Apply updates in a deterministic key order so concurrent bulk
+            # writes acquire row locks in the same order and cannot deadlock.
+            order = sorted(range(len(updates)), key=lambda i: updates[i].key)
+            for i in order:
+                item = updates[i]
                 current = await self._get_by_key(item.key)
                 fetched[item.key] = current
                 snapshots[item.key] = setting_to_read(current)
 
-            results = []
-            for item in updates:
-                result = await self._apply_update(
+            results_by_index: dict[int, RuntimeSettingRead] = {}
+            for i in order:
+                item = updates[i]
+                results_by_index[i] = await self._apply_update(
                     key=item.key,
                     value=item.value,
                     expected_version=item.expected_version,
                     current=fetched[item.key],
                 )
-                results.append(result)
+            # Keep the response and audit trail in the caller's order; only
+            # the lock acquisition order above is normalized.
+            results = [results_by_index[i] for i in range(len(updates))]
             await self.session.commit()
             for item, result in zip(updates, results, strict=True):
                 snap = snapshots[item.key]
