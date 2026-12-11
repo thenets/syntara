@@ -289,18 +289,51 @@ class ProjectService(BaseService):
 
         raise ProjectCredentialInUseError(project_name, credential_names, integration_names, total_count)
 
-    async def _cascade_cleanup_project_resources(self, project_id: UUID) -> None:  # noqa: PLR0915
+    async def _lock_project_workflows_and_check_executions(self, project_id: UUID) -> list[UUID]:
+        """Lock all of a project's workflows FOR UPDATE and verify none has a running execution.
+
+        Returns the ids of the workflow rows this transaction now holds. A
+        concurrent create_execution() against any of them blocks on the row
+        lock until this transaction ends, so an execution started afterwards
+        is always visible to a later call of this method.
+
+        Raises:
+            ProjectHasActiveExecutionsError: If any locked workflow has a
+                non-terminal execution.
+
+        """
+        from sqlalchemy import func as sa_func  # noqa: PLC0415
+
+        from syntara.authz.exceptions import ProjectHasActiveExecutionsError  # noqa: PLC0415
+        from syntara.workflows.models.execution import TERMINAL_EXECUTION_STATUSES, Execution  # noqa: PLC0415
+        from syntara.workflows.models.workflow import Workflow  # noqa: PLC0415
+
+        result = await self.session.exec(select(Workflow).where(Workflow.project_id == project_id).with_for_update())
+        locked_wf_ids = [w.id for w in result.all()]
+
+        if not locked_wf_ids:
+            return []
+
+        non_terminal_count = await self.session.scalar(
+            select(sa_func.count())
+            .select_from(Execution)
+            .where(
+                col(Execution.workflow_id).in_(locked_wf_ids),
+                col(Execution.status).not_in(TERMINAL_EXECUTION_STATUSES),
+            )
+        )
+        if non_terminal_count:
+            raise ProjectHasActiveExecutionsError(project_id, non_terminal_count)
+        return locked_wf_ids
+
+    async def _cascade_cleanup_project_resources(self, project_id: UUID) -> None:
         """Delete all project-scoped resources before hard-deleting the project.
 
         Uses bulk SQL for efficiency. Ordering respects FK constraints.
         External side-effects (Temporal schedules, file storage) are best-effort.
         """
-        from sqlalchemy import func as sa_func  # noqa: PLC0415
-        from sqlmodel import col  # noqa: PLC0415
-
         from syntara.agent_orchestrator.models.invocation import Invocation  # noqa: PLC0415
         from syntara.approvals.models.approval_request import ApprovalRequest  # noqa: PLC0415
-        from syntara.authz.exceptions import ProjectHasActiveExecutionsError  # noqa: PLC0415
         from syntara.authz.models.policy import Policy  # noqa: PLC0415
         from syntara.authz.models.role import Role  # noqa: PLC0415
         from syntara.core.models.secret import EncryptedSecret, Secret  # noqa: PLC0415
@@ -309,7 +342,7 @@ class ProjectService(BaseService):
         from syntara.integrations.models.integration import IntegrationProjectAssignment  # noqa: PLC0415
         from syntara.service_accounts.models.service_account import ServiceAccount  # noqa: PLC0415
         from syntara.service_accounts.models.service_account_credential import ServiceAccountCredential  # noqa: PLC0415
-        from syntara.workflows.models.execution import TERMINAL_EXECUTION_STATUSES, Execution  # noqa: PLC0415
+        from syntara.workflows.models.execution import Execution  # noqa: PLC0415
         from syntara.workflows.models.webhook_trigger import WebhookTrigger  # noqa: PLC0415
         from syntara.workflows.models.workflow import Workflow  # noqa: PLC0415
         from syntara.workflows.models.workflow_version import WorkflowVersion  # noqa: PLC0415
@@ -318,21 +351,9 @@ class ProjectService(BaseService):
         # created while we check and delete.  Any concurrent create_execution() will
         # block on the workflow SELECT until this transaction commits or rolls back,
         # closing the TOCTOU race between the active-execution check and the DELETE.
-        result = await self.session.exec(select(Workflow).where(Workflow.project_id == project_id).with_for_update())
-        locked_workflows = list(result.all())
-        locked_wf_ids = [w.id for w in locked_workflows]
-
-        if locked_wf_ids:
-            non_terminal_count = await self.session.scalar(
-                select(sa_func.count())
-                .select_from(Execution)
-                .where(
-                    col(Execution.workflow_id).in_(locked_wf_ids),
-                    col(Execution.status).not_in(TERMINAL_EXECUTION_STATUSES),
-                )
-            )
-            if non_terminal_count:
-                raise ProjectHasActiveExecutionsError(project_id, non_terminal_count)
+        # This first check aborts early, before the external cleanup below does work
+        # that would be wasted if the project turns out to have running executions.
+        await self._lock_project_workflows_and_check_executions(project_id)
 
         await delete_execution_plane_work_items(owner_field="project_id", owner_id=project_id)
 
@@ -341,6 +362,16 @@ class ProjectService(BaseService):
         # so it must precede the file_metadata DELETE below.
         await self._cleanup_temporal_schedules(project_id)
         await self._cleanup_file_storage(project_id)
+
+        # Step 2: The external cleanup above is slow and not covered by the lock
+        # taken in Step 1; a workflow created while it ran was never locked or
+        # checked. Re-acquire the lock and re-run the check so a workflow that
+        # appeared with a running execution aborts this delete instead of having
+        # its execution row swept while the Temporal workflow keeps running.
+        # The ids returned here are the only workflow rows this transaction may
+        # touch: every workflow-scoped delete below uses them, so rows committed
+        # after the re-lock survive.
+        locked_wf_ids = await self._lock_project_workflows_and_check_executions(project_id)
 
         # --- Delete child resources (order respects FK constraints) ---
 
@@ -354,26 +385,21 @@ class ProjectService(BaseService):
             delete(Invocation).where(Invocation.project_id == project_id)  # type: ignore[arg-type]
         )
 
-        # 3. Executions (must precede workflow deletion)
-        await self.session.exec(
-            delete(Execution).where(Execution.project_id == project_id)  # type: ignore[arg-type]
-        )
-
-        # 4. Workflows (clear published_version_id first to avoid self-ref FK,
-        #    delete webhook triggers, then versions before workflows — FK is RESTRICT, not CASCADE)
-        await self.session.exec(
-            update(Workflow)
-            .where(Workflow.project_id == project_id)  # type: ignore[arg-type]
-            .values(published_version_id=None, is_enabled=False)
-        )
-        wf_ids_subq = select(Workflow.id).where(Workflow.project_id == project_id).scalar_subquery()
-        await self.session.exec(
-            delete(WebhookTrigger).where(WebhookTrigger.workflow_id.in_(wf_ids_subq))  # type: ignore[attr-defined]
-        )
-        await self.session.exec(delete(WorkflowVersion).where(col(WorkflowVersion.workflow_id).in_(wf_ids_subq)))
-        await self.session.exec(
-            delete(Workflow).where(Workflow.project_id == project_id)  # type: ignore[arg-type]
-        )
+        # 3+4. Executions and workflows (must precede workflow deletion; clear
+        #      published_version_id first to avoid self-ref FK, then delete webhook
+        #      triggers and versions before workflows — FK is RESTRICT, not CASCADE).
+        #      All scoped to the re-locked workflow ids, never to the project, so an
+        #      execution racing this delete keeps its row.
+        if locked_wf_ids:
+            await self.session.exec(delete(Execution).where(col(Execution.workflow_id).in_(locked_wf_ids)))
+            await self.session.exec(
+                update(Workflow)
+                .where(col(Workflow.id).in_(locked_wf_ids))
+                .values(published_version_id=None, is_enabled=False)
+            )
+            await self.session.exec(delete(WebhookTrigger).where(col(WebhookTrigger.workflow_id).in_(locked_wf_ids)))
+            await self.session.exec(delete(WorkflowVersion).where(col(WorkflowVersion.workflow_id).in_(locked_wf_ids)))
+            await self.session.exec(delete(Workflow).where(col(Workflow.id).in_(locked_wf_ids)))
 
         # 5. Credentials + secrets
         secret_ids_result = await self.session.exec(
