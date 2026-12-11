@@ -5,7 +5,9 @@ import { axe } from 'vitest-axe'
 
 import { BranchHandle, BranchHandles } from './BranchHandle'
 
-// Mock @xyflow/react Handle component
+// Mock @xyflow/react Handle component. React Flow renders Handle as a plain
+// div with no role, so the mock mirrors that markup: aria-label placed on the
+// real element is not allowed by accessibility rules and must surface in tests.
 vi.mock('@xyflow/react', () => ({
   Handle: ({
     type,
@@ -22,7 +24,7 @@ vi.mock('@xyflow/react', () => ({
     style?: React.CSSProperties
     'aria-label'?: string
   }) => (
-    <button
+    <div
       data-testid={`handle-${id}`}
       data-type={type}
       data-position={position}
@@ -205,7 +207,7 @@ describe('BranchHandle', () => {
       expect(icon).not.toBeInTheDocument()
     })
 
-    it('appends path taken to aria-label on handle when taken', () => {
+    it('appends path taken to the handle wrapper name when taken', () => {
       vi.mocked(useEdges).mockReturnValue([
         { id: 'e1', source: 'node-1', sourceHandle: 'true', target: 'node-2', data: { executionStatus: 'passed' } },
       ])
@@ -215,10 +217,10 @@ describe('BranchHandle', () => {
         </BranchHandle>
       )
 
-      expect(screen.getByTestId('handle-true')).toHaveAttribute('aria-label', 'True branch output — path taken')
+      expect(screen.getByRole('group', { name: 'True branch output — path taken' })).toBeInTheDocument()
     })
 
-    it('does not append path taken to aria-label when not taken', () => {
+    it('does not append path taken to the handle wrapper name when not taken', () => {
       vi.mocked(useEdges).mockReturnValue([])
       render(
         <BranchHandle id="true" nodeId="node-1" ariaLabel="True branch output">
@@ -226,7 +228,7 @@ describe('BranchHandle', () => {
         </BranchHandle>
       )
 
-      expect(screen.getByTestId('handle-true')).toHaveAttribute('aria-label', 'True branch output')
+      expect(screen.getByRole('group', { name: 'True branch output' })).toBeInTheDocument()
     })
 
     it('applies taken class when branch is taken', () => {
@@ -264,6 +266,17 @@ describe('BranchHandle', () => {
   })
 
   describe('accessibility', () => {
+    it('names the branch handle through a named wrapper, not the role-less handle div', () => {
+      render(
+        <BranchHandle id="approved" ariaLabel="Approved branch output">
+          Approved
+        </BranchHandle>
+      )
+
+      expect(screen.getByRole('group', { name: 'Approved branch output' })).toBeInTheDocument()
+      expect(screen.getByTestId('handle-approved')).not.toHaveAttribute('aria-label')
+    })
+
     it('has no accessibility violations', async () => {
       const { container } = render(
         <BranchHandle id="test" ariaLabel="Test branch output">
