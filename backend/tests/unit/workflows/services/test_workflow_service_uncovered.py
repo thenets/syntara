@@ -6,8 +6,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import pytest
+from sqlalchemy.orm.exc import StaleDataError
 
-from syntara.workflows.exceptions import BuiltinWorkflowModifyError, WorkflowVersionConflictError
+from syntara.workflows.exceptions import (
+    BuiltinWorkflowModifyError,
+    WorkflowNotFoundError,
+    WorkflowVersionConflictError,
+)
 from syntara.workflows.services.workflow_service import WorkflowService
 
 
@@ -196,6 +201,66 @@ class TestUpdateVersionMetadata:
 
         with pytest.raises(BuiltinWorkflowModifyError, match="Builtin WF"):
             await mock_service.update_version_metadata(workflow_id, 1, change_description="sneaky edit")
+
+
+class TestDeleteWorkflowConcurrentDelete:
+    """The losing request of two concurrent deletes must see not-found, not an error."""
+
+    @pytest.mark.asyncio
+    async def test_row_deleted_before_flush_raises_not_found(self, mock_service: WorkflowService) -> None:
+        """A pointer-clearing UPDATE matching zero rows reports the workflow as gone."""
+        workflow_id = uuid4()
+        mock_workflow = MagicMock()
+        mock_workflow.is_builtin = False
+        mock_service.get_workflow_by_id = AsyncMock(return_value=mock_workflow)  # type: ignore[method-assign]
+        mock_service._get_workflow_for_update = AsyncMock(return_value=mock_workflow)  # type: ignore[method-assign]
+        mock_service.session.scalar = AsyncMock(return_value=0)  # type: ignore[method-assign]
+        mock_service.session.flush = AsyncMock(  # type: ignore[method-assign]
+            side_effect=StaleDataError("UPDATE statement expected to update 1 row(s); 0 were matched.")
+        )
+
+        with (
+            patch(
+                "syntara.workflows.services.workflow_service.delete_execution_plane_work_items",
+                new_callable=AsyncMock,
+            ),
+            patch("syntara.workflows.services.workflow_service.WebhookTriggerService") as mock_wh_cls,
+        ):
+            mock_wh_cls.return_value.delete_triggers_for_workflow = AsyncMock()
+
+            with pytest.raises(WorkflowNotFoundError):
+                await mock_service.delete_workflow(workflow_id)
+
+        mock_service.session.delete.assert_not_called()  # type: ignore[attr-defined]
+        mock_service.session.commit.assert_not_called()  # type: ignore[attr-defined]
+
+    @pytest.mark.asyncio
+    async def test_locked_fetch_finding_no_row_raises_not_found(self, mock_service: WorkflowService) -> None:
+        """Delete fetches the row under lock, so a raced delete surfaces as not-found."""
+        workflow_id = uuid4()
+        mock_workflow = MagicMock()
+        mock_workflow.is_builtin = False
+        mock_service.get_workflow_by_id = AsyncMock(return_value=mock_workflow)  # type: ignore[method-assign]
+        mock_service.session.scalar = AsyncMock(return_value=0)  # type: ignore[method-assign]
+        result = MagicMock()
+        result.one_or_none.return_value = None
+        mock_service.session.exec.return_value = result  # type: ignore[attr-defined]
+
+        with (
+            patch(
+                "syntara.workflows.services.workflow_service.delete_execution_plane_work_items",
+                new_callable=AsyncMock,
+            ),
+            patch("syntara.workflows.services.workflow_service.WebhookTriggerService") as mock_wh_cls,
+            patch("syntara.workflows.services.workflow_service.AuditEventDispatcher"),
+            patch.object(WorkflowService, "_schedule_trigger_deletion"),
+        ):
+            mock_wh_cls.return_value.delete_triggers_for_workflow = AsyncMock()
+
+            with pytest.raises(WorkflowNotFoundError):
+                await mock_service.delete_workflow(workflow_id)
+
+        mock_service.session.delete.assert_not_called()  # type: ignore[attr-defined]
 
 
 class TestRestoreWorkflowVersionSourceLabel:
