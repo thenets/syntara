@@ -199,6 +199,36 @@ def _build_multi_intermediate_converge_graph() -> WorkflowGraph:
     return WorkflowGraph(backend)
 
 
+def _build_upstream_failure_converge_graph() -> WorkflowGraph:
+    """Build: trigger -> broken -> [node_x, node_y] -> converge_node (CoF) -> node_c.
+
+    ``broken`` sits above the fork, outside the converge's parallel section;
+    ``node_x`` and ``node_y`` are inside it.
+    """
+    backend = InMemoryGraphBackend()
+    backend.add_node("trigger", {"id": "trigger", "type": "manual_trigger", "parameters": {}})
+    backend.add_node("broken", {"id": "broken", "type": "script_python", "parameters": {}})
+    backend.add_node("node_x", {"id": "node_x", "type": "script_python", "parameters": {}})
+    backend.add_node("node_y", {"id": "node_y", "type": "script_python", "parameters": {}})
+    backend.add_node(
+        "converge_node",
+        {
+            "id": "converge_node",
+            "type": "converge",
+            "parameters": {"strategy": "all"},
+            "settings": {"continue_on_failure": True},
+        },
+    )
+    backend.add_node("node_c", {"id": "node_c", "type": "script_python", "parameters": {}})
+    backend.add_edge("trigger", "broken", None)
+    backend.add_edge("broken", "node_x", None)
+    backend.add_edge("broken", "node_y", None)
+    backend.add_edge("node_x", "converge_node", None)
+    backend.add_edge("node_y", "converge_node", None)
+    backend.add_edge("converge_node", "node_c", None)
+    return WorkflowGraph(backend)
+
+
 def _run_schedule_successors(
     wf: OrchestratorWorkflow,
     completed_node_id: str,
@@ -1595,6 +1625,55 @@ class TestConvergeCofFailure:
 
         # Both CoF-failed: completed_count = 2 >= n_required=2
         assert wf._are_predecessors_complete("converge_node", graph) is True
+
+
+# ---------------------------------------------------------------------------
+# Tests: Converge CoF vs failures outside the fan-out
+# ---------------------------------------------------------------------------
+
+
+class TestConvergeCofUpstreamFailure:
+    """CoF on a converge must only absorb failures that start in its fan-out."""
+
+    def test_converge_cof_scopes_consolation_to_fan_out_failures(self) -> None:
+        """A failure above the fork stops the run; a failure in a branch is absorbed.
+
+        The converge has continue_on_failure, but that setting only speaks for
+        the converge's own fan-out. A node above the fork that fails without
+        continue_on_failure governs its own fate: the converge fails without
+        consolation, its successors are skipped, and the execution reports an
+        unhandled failure. A failure that starts inside the fan-out is still
+        absorbed by the converge's continue_on_failure.
+        """
+        graph = _build_upstream_failure_converge_graph()
+
+        # Failure above the fork, outside the converge's parallel section.
+        wf = _make_workflow()
+        wf._build_converge_branch_nodes_index(graph)
+        wf.failed_nodes["broken"] = "boom"
+        wf.skipped_nodes.update({"node_x", "node_y"})
+
+        wf._check_converge_successors("broken", graph, pending_tasks={})
+
+        assert "converge_node" in wf.failed_nodes
+        assert "converge_node" not in wf._cof_failed_nodes
+        assert wf._timed_out_converge_nodes == set()
+        assert "node_c" in wf.skipped_nodes
+        assert wf._has_unhandled_failure is True
+        assert wf._build_result("exec-1", include_node_results=False)["status"] == "failed"
+
+        # Failure inside the fan-out: the converge's continue_on_failure applies.
+        wf = _make_workflow()
+        wf._build_converge_branch_nodes_index(graph)
+        wf.failed_nodes["node_x"] = "boom"
+
+        wf._check_converge_successors("node_x", graph, pending_tasks={})
+
+        assert "converge_node" in wf.failed_nodes
+        assert "converge_node" in wf._cof_failed_nodes
+        assert "converge_node" in wf._timed_out_converge_nodes
+        assert "node_c" not in wf.skipped_nodes
+        assert wf._has_unhandled_failure is False
 
 
 # ---------------------------------------------------------------------------
