@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
+import httpx
 import structlog
 from langchain_core.messages.tool import ToolMessage
 from langgraph.prebuilt.tool_node import ToolCallRequest
@@ -20,7 +21,7 @@ from langgraph.types import Command
 from syntara.agent_orchestrator.audit.tool_management import ToolInvocationEvent, ToolInvocationStatus
 from syntara.agent_orchestrator.exceptions import InvocationCancelledError
 from syntara.agent_orchestrator.tool_manager.tool_services import _get_tool_manager_client
-from syntara.agent_orchestrator.utils import retry_with_backoff
+from syntara.agent_orchestrator.utils import is_retryable_error, retry_with_backoff
 from syntara.agent_orchestrator.utils.cancellation import raise_if_invocation_cancelled
 from syntara.audit.dispatcher import AuditEventDispatcher
 from syntara.core.config.base import get_settings
@@ -37,6 +38,26 @@ logger = structlog.stdlib.get_logger(__name__)
 
 # Constants
 MAX_ERROR_MESSAGE_LENGTH = 500
+
+
+def _is_retryable_tool_error(error: Exception) -> bool:
+    """Classify a tool-call error as retryable or non-retryable.
+
+    A timeout or a dropped connection cannot tell whether the tool server
+    already executed the call, so re-issuing it may run a non-idempotent
+    tool a second time. Such uncertain-outcome errors are never retried;
+    everything else keeps the generic retry classification.
+
+    Args:
+        error: The exception raised during tool execution.
+
+    Returns:
+        True if the tool call may be safely re-issued, False otherwise.
+
+    """
+    if isinstance(error, TimeoutError | ConnectionError | httpx.TimeoutException | httpx.ConnectError):
+        return False
+    return is_retryable_error(error)
 
 
 def _create_error_tool_message(error: Exception, tool_call_id: str, tool_name: str) -> ToolMessage:
@@ -365,7 +386,7 @@ def create_tool_awrapper(
         activity_name=activity_name,
     )
 
-    @retry_with_backoff
+    @retry_with_backoff(retryable_error=_is_retryable_tool_error)
     async def _execute(
         request: ToolCallRequest, execute: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command[Any]]]
     ) -> ToolMessage | Command[Any]:
@@ -467,15 +488,17 @@ def create_tool_wrapper(
     ) -> ToolMessage | Command[Any]:
         """Execute synchronous tool with retry logic."""
         # For sync tools, we use a simplified retry approach
-        # since we can't use the async retry_with_backoff decorator
+        # since we can't use the async retry_with_backoff decorator.
+        # Uncertain-outcome errors (timeouts, dropped connections) are not
+        # retried for the same reason as in the async path above.
         settings = get_settings()
         max_retries = settings.adapter_max_retries
 
         for attempt in range(max_retries + 1):
             try:
                 return execute(request)
-            except Exception:
-                if attempt < max_retries:
+            except Exception as error:
+                if attempt < max_retries and _is_retryable_tool_error(error):
                     # Simple exponential backoff for sync retry
                     backoff_time = settings.adapter_initial_backoff_seconds * (
                         settings.adapter_backoff_growth_factor**attempt
@@ -483,7 +506,7 @@ def create_tool_wrapper(
                     backoff_time = min(backoff_time, settings.adapter_max_backoff_seconds)
                     time.sleep(backoff_time)
                     continue
-                # Final attempt failed, re-raise the error
+                # Final attempt failed (or error not retryable), re-raise the error
                 raise
 
         # This should never be reached, but satisfy type checker
