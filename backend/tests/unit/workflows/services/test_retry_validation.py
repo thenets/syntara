@@ -989,6 +989,80 @@ async def test_validate_retry_allows_failure_under_failed_converge() -> None:
     assert verdict.eligible is True
 
 
+def _any_converge_definition() -> dict[str, Any]:
+    """Two branches into an any-converge (one success satisfies it), then a tail.
+
+    The converge completed on the succeeding branch alone, so the failed
+    sibling branch is moot — but the tail step failed for its own reasons and
+    still needs a retry.
+    """
+    branch_p = {"id": "step_p", "type": "script_bash", "parameters": {"code": "exit 1"}}
+    branch_q = {"id": "step_q", "type": "script_bash", "parameters": {"code": "echo ok"}}
+    join = {"id": "join", "type": "converge", "parameters": {"nRequired": 1}}
+    tail = {"id": "step_z", "type": "script_bash", "parameters": {"code": "exit 1"}}
+    return {
+        "triggers": TRIGGERS,
+        "nodes": [branch_p, branch_q, join, tail],
+        "edges": [
+            {"from": "trigger_1", "to": "step_p"},
+            {"from": "trigger_1", "to": "step_q"},
+            {"from": "step_p", "to": "join"},
+            {"from": "step_q", "to": "join"},
+            {"from": "join", "to": "step_z"},
+        ],
+    }
+
+
+def _any_converge_session(execution: Mock, failed: list[Mock]) -> AsyncSession:
+    """Session where the converge completed via the succeeding branch only."""
+    return _run_session(
+        execution,
+        _any_converge_definition(),
+        failed=failed,
+        completed=[_make_completed_activity("step_q"), _make_completed_activity("join")],
+    )
+
+
+@pytest.mark.asyncio
+async def test_validate_retry_default_selection_skips_mooted_branch_but_retries_tail() -> None:
+    """A completed any-converge moots only the branch failures that fed it.
+
+    The default selection covers every failed node, so the mooted branch is
+    dropped and the still-meaningful downstream failure retries on its own.
+    An explicit selection that names the mooted branch keeps the hard
+    rejection: the caller asked for a branch the workflow already moved past.
+    """
+    execution = _make_execution(ExecutionStatus.FAILED)
+    session = _any_converge_session(execution, [_make_activity("step_p"), _make_activity("step_z")])
+
+    default = await validate_retry_from_failure(session, execution.id, [])
+
+    assert default.eligible is True
+    assert default.reason is None
+    assert default.eligible_point_ids == ["step_z"]
+    assert default.step_count_by_eligible_point == {"step_z": 1}
+    assert default.total_step_count == 1
+    assert default.retained_result_count == 2
+
+    for explicit in (["step_p"], ["step_p", "step_z"]):
+        explicit_session = _any_converge_session(execution, [_make_activity("step_p"), _make_activity("step_z")])
+        rejected = await validate_retry_from_failure(explicit_session, execution.id, explicit)
+        assert rejected.eligible is False
+        assert "join" in (rejected.reason or "")
+
+
+@pytest.mark.asyncio
+async def test_validate_retry_default_selection_rejects_when_every_failure_is_mooted() -> None:
+    """With no failed node left after dropping mooted ones, the retry still rejects."""
+    execution = _make_execution(ExecutionStatus.FAILED)
+    session = _any_converge_session(execution, [_make_activity("step_p")])
+
+    verdict = await validate_retry_from_failure(session, execution.id, [])
+
+    assert verdict.eligible is False
+    assert "already-completed converge" in (verdict.reason or "")
+
+
 def _run_session(
     execution: Mock,
     definition: dict[str, Any],
