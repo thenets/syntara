@@ -5632,22 +5632,6 @@ class TestReconcileStaleExecutions:
         assert execution.error_details == "activity timed out"
 
     @pytest.mark.asyncio
-    async def test_still_running_in_temporal_is_skipped(self) -> None:
-        """Executions still running in Temporal are skipped to avoid duplicate monitoring."""
-        service, mock_session, mock_client = self._make_service()
-        execution = self._make_stale_execution()
-
-        mock_result = Mock()
-        mock_result.all.return_value = [execution]
-        mock_session.exec = AsyncMock(return_value=mock_result)
-
-        mock_client.get_workflow_handle = Mock(return_value=self._make_temporal_handle("RUNNING"))
-
-        await service.reconcile_stale_executions()
-
-        mock_session.commit.assert_not_awaited()
-
-    @pytest.mark.asyncio
     async def test_temporal_error_continues_to_next(self) -> None:
         """A Temporal error on one execution doesn't block reconciling others."""
         from temporalio.exceptions import TemporalError
@@ -5859,6 +5843,51 @@ class TestReconcileStaleExecutions:
             await service.reconcile_stale_executions()
 
         assert execution.status == ExecutionStatus.COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_still_running_in_temporal_reattaches_monitoring() -> None:
+    """A still-open workflow gets monitoring re-attached after a worker restart.
+
+    The monitoring task lives in the worker process; a mid-run restart
+    kills it while the workflow keeps running. Reconciliation must start
+    a new monitor instead of leaving the execution row unsynced, without
+    writing a terminal status while the workflow is still open, and must
+    not duplicate a monitor that is already registered.
+    """
+    builders = TestReconcileStaleExecutions()
+    service, mock_session, mock_client = builders._make_service()
+    execution = builders._make_stale_execution()
+
+    mock_result = Mock()
+    mock_result.all.return_value = [execution]
+    mock_session.exec = AsyncMock(return_value=mock_result)
+
+    mock_client.get_workflow_handle = Mock(return_value=builders._make_temporal_handle("RUNNING"))
+
+    release = asyncio.Event()
+    monitor_calls: list[int] = []
+
+    async def parked_monitor(*_args: object, **_kwargs: object) -> None:
+        monitor_calls.append(1)
+        await release.wait()
+
+    with patch.object(service, "_monitor_execution", parked_monitor):
+        # The original monitor died with the restarted worker: none is registered.
+        await service.reconcile_stale_executions()
+
+        assert service.is_monitoring_execution(execution.id)
+        assert execution.status == ExecutionStatus.RUNNING
+        mock_session.commit.assert_not_awaited()
+
+        # A healthy worker already monitoring this execution keeps a single task.
+        await asyncio.sleep(0.01)
+        await service.reconcile_stale_executions()
+
+        assert len(service._sync_tasks) == 1
+        assert len(monitor_calls) == 1
+
+    await service.shutdown()
 
 
 class TestQueryActivityIoOutputMerge:
