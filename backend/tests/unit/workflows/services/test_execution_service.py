@@ -4,11 +4,12 @@ These tests verify the business logic layer for execution management.
 """
 
 from datetime import UTC, datetime
-from typing import Any, ClassVar
-from unittest.mock import AsyncMock, Mock, patch
+from typing import Any, ClassVar, cast
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 from uuid import UUID, uuid4
 
 import pytest
+from sqlalchemy.exc import IntegrityError, PendingRollbackError
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from syntara.core.exceptions import SafeValueError
@@ -47,6 +48,33 @@ def _exec_results(*results: object, users: object = ()) -> object:
         return queue.pop(0) if queue else []
 
     return _next
+
+
+class _PoisonAfterFailedCommit:
+    """Stand-in for a session-bound ORM object.
+
+    Serves plain attribute values until ``poison`` is called, after which any
+    attribute access raises PendingRollbackError — mirroring what a
+    session-bound object does once a failed commit has left the session
+    rollback-required.
+    """
+
+    def __init__(self, properties: dict[str, Any]) -> None:
+        self._properties = properties
+        self._poisoned = False
+
+    def poison(self) -> None:
+        self._poisoned = True
+
+    def __getattr__(self, name: str) -> object:
+        if object.__getattribute__(self, "_poisoned"):
+            rollback_msg = "This session is in a transaction rollback state"
+            raise PendingRollbackError(rollback_msg)
+        try:
+            return object.__getattribute__(self, "_properties")[name]
+        except KeyError:
+            msg = f"no attribute {name!r}"
+            raise AttributeError(msg) from None
 
 
 class TestExecutionServiceBase:
@@ -750,6 +778,145 @@ class TestCreateExecution:
 
         # Verify it propagates to the returned ExecutionRead
         assert result.interface == "api"
+
+
+class TestCommitFailureCleanup:
+    """Commit failures must clean up the started Temporal workflow.
+
+    Once a commit fails the session is pending rollback, and attribute access
+    on session-bound ORM objects can itself raise. The cleanup path must not
+    depend on those objects.
+    """
+
+    @staticmethod
+    def _make_temporal_mock() -> tuple[MagicMock, str]:
+        """Build a Temporal service mock with start/cancel spies."""
+        mock_temporal = MagicMock()
+        temporal_workflow_id = f"temporal-{uuid4()}"
+        temporal_result = Mock()
+        temporal_result.temporal_workflow_id = temporal_workflow_id
+        temporal_result.execution_id = str(uuid4())
+        temporal_result.temporal_run_id = f"run-{uuid4()}"
+        mock_temporal.start_workflow = AsyncMock(return_value=temporal_result)
+        mock_temporal.cancel_workflow = AsyncMock()
+        return mock_temporal, temporal_workflow_id
+
+    @staticmethod
+    def _make_workflow() -> _PoisonAfterFailedCommit:
+        return _PoisonAfterFailedCommit(
+            {
+                "id": uuid4(),
+                "name": "test-workflow",
+                "project_id": uuid4(),
+                "created_by": uuid4(),
+                "published_version_id": None,
+                "is_builtin": False,
+            }
+        )
+
+    @staticmethod
+    def _make_workflow_version() -> _PoisonAfterFailedCommit:
+        return _PoisonAfterFailedCommit(
+            {
+                "id": uuid4(),
+                "version": 1,
+                "workflow_definition": {
+                    "triggers": [{"id": "t1", "type": "manual_trigger", "parameters": {}}],
+                },
+            }
+        )
+
+    @pytest.mark.asyncio
+    async def test_commit_failure_cancels_temporal_when_session_objects_raise(self) -> None:
+        """Cancel still runs when attribute access on session-bound objects raises after a failed commit.
+
+        A failed commit leaves the session pending rollback; reading attributes
+        off the workflow/version objects then raises. That must not skip the
+        Temporal cancel, and the rollback error must not replace the original
+        commit failure.
+        """
+        mock_session = Mock(spec=AsyncSession)
+        mock_session.scalar = AsyncMock(return_value=0)
+        mock_session.add = Mock()
+
+        workflow = self._make_workflow()
+        workflow_version = self._make_workflow_version()
+
+        async def _fail_commit() -> None:
+            # Simulate the poisoned post-failure state of the session before
+            # the commit error surfaces.
+            workflow.poison()
+            workflow_version.poison()
+            commit_msg = "DB commit failed"
+            raise RuntimeError(commit_msg)
+
+        mock_session.commit = AsyncMock(side_effect=_fail_commit)
+
+        mock_temporal, temporal_workflow_id = self._make_temporal_mock()
+
+        mock_user = Mock(spec=User)
+        mock_user.id = uuid4()
+        mock_user.display_name = "Test User"
+        service = ExecutionService(session=mock_session, user=mock_user, temporal_service=mock_temporal)
+
+        with (
+            patch(
+                "syntara.workflows.services.execution_service.resolve_user_display_name",
+                new_callable=AsyncMock,
+                return_value="Author",
+            ),
+            pytest.raises(RuntimeError, match="DB commit failed") as exc_info,
+        ):
+            await service._start_temporal_and_create_execution(
+                workflow=cast("Workflow", workflow),
+                workflow_version=cast("WorkflowVersion", workflow_version),
+                input_data={},
+                trigger_node_id="t1",
+                recorder=MagicMock(),
+                component=Mock(),
+            )
+
+        # The original commit failure propagates, not a rollback error raised
+        # while building the cleanup audit event.
+        assert not isinstance(exc_info.value, PendingRollbackError)
+        mock_temporal.cancel_workflow.assert_awaited_once_with(temporal_workflow_id=temporal_workflow_id)
+
+    @pytest.mark.asyncio
+    async def test_commit_failure_integrity_error_maps_to_not_found(self) -> None:
+        """A foreign-key violation from a concurrent delete surfaces as not-found, not a 500."""
+        mock_session = Mock(spec=AsyncSession)
+        mock_session.scalar = AsyncMock(return_value=0)
+        mock_session.add = Mock()
+        mock_session.commit = AsyncMock(
+            side_effect=IntegrityError("INSERT INTO executions ...", {}, Exception("fk workflow no longer exists"))
+        )
+
+        workflow = self._make_workflow()
+        workflow_version = self._make_workflow_version()
+
+        mock_temporal, temporal_workflow_id = self._make_temporal_mock()
+
+        mock_user = Mock(spec=User)
+        mock_user.id = uuid4()
+        mock_user.display_name = "Test User"
+        service = ExecutionService(session=mock_session, user=mock_user, temporal_service=mock_temporal)
+
+        with patch(
+            "syntara.workflows.services.execution_service.resolve_user_display_name",
+            new_callable=AsyncMock,
+            return_value="Author",
+        ):
+            with pytest.raises(WorkflowNotFoundError):
+                await service._start_temporal_and_create_execution(
+                    workflow=cast("Workflow", workflow),
+                    workflow_version=cast("WorkflowVersion", workflow_version),
+                    input_data={},
+                    trigger_node_id="t1",
+                    recorder=MagicMock(),
+                    component=Mock(),
+                )
+
+        mock_temporal.cancel_workflow.assert_awaited_once_with(temporal_workflow_id=temporal_workflow_id)
 
 
 class TestConcurrencyCheck:

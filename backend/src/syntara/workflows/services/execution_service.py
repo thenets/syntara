@@ -12,6 +12,7 @@ from uuid import UUID, uuid4
 import jsonschema
 import structlog
 from referencing.exceptions import Unresolvable
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload
 from sqlalchemy.sql import Select
 from sqlmodel import and_, col, func, select
@@ -494,17 +495,18 @@ class ExecutionService(UserReferenceResolverMixin, BaseService):
         )
 
         self.session.add(execution)
+
+        # Snapshot plain values for the failure path before committing: once a
+        # commit fails the session needs rollback, and attribute access on the
+        # session-bound workflow/execution objects can itself raise, which
+        # would otherwise abort the Temporal cleanup below.
+        workflow_id, workflow_name = workflow.id, workflow.name
+
         try:
             await self.session.commit()
         except Exception as exc:
-            self._emit_lifecycle_event(
-                execution_id=execution.id,
-                workflow_id=workflow.id,
-                workflow_name=workflow.name,
-                action=ExecutionAction.STARTED,
-                mode=ExecutionMode.STANDARD.value,
-                error_type=type(exc).__name__,
-            )
+            # Cancel the orphaned Temporal workflow first, using only the
+            # pre-captured locals, so nothing can skip this cleanup.
             if self.temporal_service is not None:
                 try:
                     await self.temporal_service.cancel_workflow(temporal_workflow_id=temporal_workflow_id)
@@ -519,6 +521,26 @@ class ExecutionService(UserReferenceResolverMixin, BaseService):
                         temporal_workflow_id=temporal_workflow_id,
                         execution_id=str(execution_id),
                     )
+            # Best-effort audit trail: must never mask the original failure.
+            try:
+                self._emit_lifecycle_event(
+                    execution_id=execution_id,
+                    workflow_id=workflow_id,
+                    workflow_name=workflow_name,
+                    action=ExecutionAction.STARTED,
+                    mode=ExecutionMode.STANDARD.value,
+                    error_type=type(exc).__name__,
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to emit execution lifecycle event after DB commit failure",
+                    execution_id=str(execution_id),
+                    workflow_id=str(workflow_id),
+                )
+            if isinstance(exc, IntegrityError):
+                # The referenced workflow or project was deleted concurrently;
+                # a not-found response is more accurate than an internal error.
+                raise WorkflowNotFoundError(workflow_id) from exc
             raise
 
         logger.info(
