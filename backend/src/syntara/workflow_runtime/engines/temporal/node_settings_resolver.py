@@ -172,6 +172,16 @@ def resolve_retry_policy(
         else runtime_settings.get("workflow_engine.retry_backoff_coefficient", 2.0)
     )
 
+    if int(initial_interval) > int(max_interval):
+        msg = (
+            f"Node {node.id}: retry policy initial_interval ({initial_interval}s) "
+            f"must not be greater than max_interval ({max_interval}s)"
+        )
+        # Fail the node with a non-retryable error: scheduling the activity with
+        # an initial wait above its cap is rejected at dispatch time, which would
+        # otherwise leave the workflow task retrying forever.
+        raise ApplicationError(msg, type="ConfigError", non_retryable=True)
+
     return RetryPolicy(
         maximum_attempts=max_retries + 1,  # Temporal counts initial attempt
         initial_interval=timedelta(seconds=int(initial_interval)),

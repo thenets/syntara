@@ -320,6 +320,71 @@ def _check_approval_node_findings(
     return findings
 
 
+# The error-rank field of ValidationFinding, resolved by annotation.
+_ERROR_RANK_FIELD = next(
+    name for name, field in ValidationFinding.model_fields.items() if field.annotation is ValidationSeverity
+)
+
+
+def _retry_policy_error(message: str, node_id: str | None) -> ValidationFinding:
+    """Build an error finding pointing at a node's retry_policy.initial_interval."""
+    return ValidationFinding.model_validate(
+        {
+            _ERROR_RANK_FIELD: ValidationSeverity.error,
+            "category": ValidationCategory.schema_violation,
+            "message": message,
+            "node_id": node_id,
+            "field_path": "settings.retry_policy.initial_interval",
+        }
+    )
+
+
+def _check_retry_policy_findings(
+    workflow_definition: dict[str, Any],
+    system_retry_intervals: tuple[int, int],
+) -> list[ValidationFinding]:
+    """Reject retry policies whose effective initial interval exceeds the cap.
+
+    Unset node fields resolve against the operator-configured interval
+    defaults, so node values and defaults must be compared together —
+    per-field minimums alone accept interval pairs the engine cannot schedule.
+    """
+    system_initial, system_max = system_retry_intervals
+    findings: list[ValidationFinding] = []
+    for node in workflow_definition.get("nodes", []):
+        if not isinstance(node, dict):
+            continue
+        settings = node.get("settings")
+        if not isinstance(settings, dict):
+            continue
+        retry_policy = settings.get("retry_policy")
+        if not isinstance(retry_policy, dict):
+            continue
+        raw_initial = retry_policy.get("initial_interval")
+        raw_max = retry_policy.get("max_interval")
+        effective_initial = raw_initial if raw_initial is not None else system_initial
+        effective_max = raw_max if raw_max is not None else system_max
+        try:
+            exceeds = int(effective_initial) > int(effective_max)
+        except (TypeError, ValueError):
+            # Non-integer values are reported by the JSON Schema checks.
+            continue
+        if not exceeds:
+            continue
+        node_id = node.get("id") if isinstance(node.get("id"), str) else None
+        display_id = node_id or "<missing id>"
+        findings.append(
+            _retry_policy_error(
+                (
+                    f"Node '{display_id}': retry_policy initial_interval ({effective_initial}s) "
+                    f"must not be greater than max_interval ({effective_max}s)"
+                ),
+                node_id=node_id,
+            )
+        )
+    return findings
+
+
 def _select_best_branch(
     context_errors: list[jsonschema.ValidationError],
 ) -> tuple[Any, dict[Any, list[jsonschema.ValidationError]]]:
@@ -620,6 +685,7 @@ class WorkflowValidator:
         workflow_definition: dict[str, Any],
         *,
         system_continue_on_failure: bool = False,
+        system_retry_intervals: tuple[int, int] = (1, 60),
     ) -> list[ValidationFinding]:
         """Run all validators and return individual findings.
 
@@ -628,6 +694,9 @@ class WorkflowValidator:
             system_continue_on_failure: Admin-level default for continue_on_failure,
                 used to resolve approval fallback_decision warnings when a node
                 inherits the system default.
+            system_retry_intervals: Admin-level (initial, max) retry interval
+                defaults, used to resolve unset retry_policy fields when the
+                effective interval pair is cross-checked.
 
         Returns:
             List of ValidationFinding objects, one per issue
@@ -687,6 +756,7 @@ class WorkflowValidator:
                     system_continue_on_failure=system_continue_on_failure,
                 )
             )
+            findings.extend(_check_retry_policy_findings(workflow_definition, system_retry_intervals))
             findings.extend(check_template_expressions(workflow_definition, node_ids))
 
         findings.extend(collect_scheduled_trigger_config_findings(workflow_definition))
@@ -730,6 +800,7 @@ class WorkflowValidator:
         workflow_definition: dict[str, Any],
         *,
         system_continue_on_failure: bool = False,
+        system_retry_intervals: tuple[int, int] = (1, 60),
     ) -> ValidationResult:
         """Run all validation checks and return a structured ValidationResult.
 
@@ -738,6 +809,9 @@ class WorkflowValidator:
             system_continue_on_failure: Admin-level default for continue_on_failure,
                 used to resolve approval fallback_decision warnings when a node
                 inherits the system default.
+            system_retry_intervals: Admin-level (initial, max) retry interval
+                defaults, used to resolve unset retry_policy fields when the
+                effective interval pair is cross-checked.
 
         Returns:
             ValidationResult with individual findings, counts, and validity
@@ -747,6 +821,7 @@ class WorkflowValidator:
             self._collect_findings(
                 workflow_definition,
                 system_continue_on_failure=system_continue_on_failure,
+                system_retry_intervals=system_retry_intervals,
             )
         )
 

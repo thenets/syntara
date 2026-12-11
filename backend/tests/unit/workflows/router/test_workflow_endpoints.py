@@ -9,6 +9,8 @@ from uuid import uuid4
 import pytest
 from fastapi import HTTPException
 
+from syntara.workflows.exceptions import WorkflowDefinitionInvalidError
+from syntara.workflows.models.workflow_validation_result import WorkflowValidateRequest
 from syntara.workflows.models.workflow_version import PublishVersionRequest
 from syntara.workflows.router import (
     get_workflow,
@@ -18,6 +20,7 @@ from syntara.workflows.router import (
     publish_workflow_version,
     restore_workflow_version,
     update_workflow,
+    validate_workflow_definition,
 )
 
 if TYPE_CHECKING:
@@ -272,3 +275,85 @@ class TestWorkflowEndpoints:
         )
         mock_build.assert_awaited_once_with(mock_workflow, mock_version, mock_service)
         assert result is mock_response
+
+
+@pytest.mark.asyncio
+async def test_validate_rejects_initial_retry_interval_above_default_max() -> None:
+    """The validate endpoint flags a retry initial interval above the default cap.
+
+    Unset retry_policy fields resolve against operator-configured defaults, so
+    an initial interval above the default cap is rejected with a structured
+    finding instead of being accepted and breaking activity scheduling later.
+    """
+    definition: dict[str, Any] = {
+        "schema_version": "2.1.0",
+        "name": "retry-validate",
+        "triggers": [{"id": "t1", "type": "manual_trigger", "parameters": {}}],
+        "nodes": [
+            {
+                "id": "n1",
+                "type": "http_request",
+                "parameters": {"method": "GET", "url": "https://example.com"},
+                "settings": {"retry_policy": {"initial_interval": 61}},
+            }
+        ],
+        "edges": [{"from": "t1", "to": "n1"}],
+    }
+    request = WorkflowValidateRequest(workflow_definition=definition)
+
+    with (
+        patch(
+            "syntara.workflows.router.get_system_continue_on_failure",
+            new_callable=AsyncMock,
+            return_value=False,
+        ),
+        patch(
+            "syntara.workflows.router.get_system_retry_intervals",
+            new_callable=AsyncMock,
+            return_value=(1, 60),
+            create=True,
+        ),
+    ):
+        with pytest.raises(WorkflowDefinitionInvalidError) as exc_info:
+            await validate_workflow_definition(request=request, current_user=MagicMock())
+
+    flagged = [f for f in exc_info.value.validation_result.findings if "initial_interval" in f.message]
+    assert len(flagged) == 1
+    assert flagged[0].node_id == "n1"
+
+
+@pytest.mark.asyncio
+async def test_validate_accepts_initial_retry_interval_within_default_max() -> None:
+    """The validate endpoint accepts a retry initial interval within the default cap."""
+    definition: dict[str, Any] = {
+        "schema_version": "2.1.0",
+        "name": "retry-validate-ok",
+        "triggers": [{"id": "t1", "type": "manual_trigger", "parameters": {}}],
+        "nodes": [
+            {
+                "id": "n1",
+                "type": "http_request",
+                "parameters": {"method": "GET", "url": "https://example.com"},
+                "settings": {"retry_policy": {"initial_interval": 30}},
+            }
+        ],
+        "edges": [{"from": "t1", "to": "n1"}],
+    }
+    request = WorkflowValidateRequest(workflow_definition=definition)
+
+    with (
+        patch(
+            "syntara.workflows.router.get_system_continue_on_failure",
+            new_callable=AsyncMock,
+            return_value=False,
+        ),
+        patch(
+            "syntara.workflows.router.get_system_retry_intervals",
+            new_callable=AsyncMock,
+            return_value=(1, 60),
+            create=True,
+        ),
+    ):
+        result = await validate_workflow_definition(request=request, current_user=MagicMock())
+
+    assert result.is_valid is True

@@ -18,10 +18,19 @@ async def get_system_continue_on_failure() -> bool:
     return await cache.get_bool("workflow_engine.continue_on_failure", default=False)
 
 
+async def get_system_retry_intervals() -> tuple[int, int]:
+    """Fetch the admin-level (initial, max) retry interval defaults from settings cache."""
+    cache = get_runtime_settings()
+    initial = await cache.get_int("workflow_engine.retry_initial_interval", default=1)
+    maximum = await cache.get_int("workflow_engine.retry_max_interval", default=60)
+    return initial, maximum
+
+
 __all__ = [
     "WorkflowValidator",
     "collect_scheduled_trigger_config_findings",
     "get_system_continue_on_failure",
+    "get_system_retry_intervals",
     "validate_workflow_references",
     "workflow_validator",
 ]

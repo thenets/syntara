@@ -77,6 +77,7 @@ from syntara.workflows.services.webhook_trigger_service import WEBHOOK_TRIGGER_T
 from syntara.workflows.services.workflow_diff import generate_change_summary
 from syntara.workflows.validators import (
     get_system_continue_on_failure,
+    get_system_retry_intervals,
     validate_workflow_references,
     workflow_validator,
 )
@@ -642,6 +643,7 @@ class WorkflowService(UserReferenceResolverMixin, BaseService):
         recorder = get_metrics_recorder()
         component = ComponentLabel.WORKFLOW_ENGINE
         system_cof = await get_system_continue_on_failure()
+        system_retry_intervals = await get_system_retry_intervals()
 
         with recorder.time(
             MetricType.WORKFLOW_VALIDATION_DURATION,
@@ -650,6 +652,7 @@ class WorkflowService(UserReferenceResolverMixin, BaseService):
             result = workflow_validator.collect_findings(
                 workflow_definition,
                 system_continue_on_failure=system_cof,
+                system_retry_intervals=system_retry_intervals,
             )
 
         has_validation_issues = _has_validation_issues(result)
@@ -1222,6 +1225,7 @@ class WorkflowService(UserReferenceResolverMixin, BaseService):
         """
         recorder = get_metrics_recorder()
         system_cof = await get_system_continue_on_failure()
+        system_retry_intervals = await get_system_retry_intervals()
 
         with recorder.time(
             MetricType.WORKFLOW_VALIDATION_DURATION,
@@ -1230,6 +1234,7 @@ class WorkflowService(UserReferenceResolverMixin, BaseService):
             result = workflow_validator.collect_findings(
                 workflow_definition,
                 system_continue_on_failure=system_cof,
+                system_retry_intervals=system_retry_intervals,
             )
 
         workflow.has_validation_issues = _has_validation_issues(result)
@@ -1419,9 +1424,11 @@ class WorkflowService(UserReferenceResolverMixin, BaseService):
 
         definition = target_version.workflow_definition
         system_cof = await get_system_continue_on_failure()
+        system_retry_intervals = await get_system_retry_intervals()
         result = workflow_validator.collect_findings(
             definition,
             system_continue_on_failure=system_cof,
+            system_retry_intervals=system_retry_intervals,
         )
         if len(definition.get("nodes", [])) == 0:
             result = ValidationResult.from_findings(
