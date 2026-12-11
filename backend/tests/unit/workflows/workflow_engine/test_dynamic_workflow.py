@@ -138,6 +138,22 @@ def _build_three_branch_converge_graph(config: dict[str, Any]) -> WorkflowGraph:
     return WorkflowGraph(backend)
 
 
+def _build_two_branch_converge_graph(config: dict[str, Any]) -> WorkflowGraph:
+    """Build: trigger -> [node_a, node_b] -> converge_node -> node_c."""
+    backend = InMemoryGraphBackend()
+    backend.add_node("trigger", {"id": "trigger", "type": "manual_trigger", "parameters": {}})
+    backend.add_node("node_a", {"id": "node_a", "type": "script_python", "parameters": {}})
+    backend.add_node("node_b", {"id": "node_b", "type": "script_python", "parameters": {}})
+    backend.add_node("converge_node", {"id": "converge_node", "type": "converge", "parameters": config})
+    backend.add_node("node_c", {"id": "node_c", "type": "script_python", "parameters": {}})
+    backend.add_edge("trigger", "node_a", None)
+    backend.add_edge("trigger", "node_b", None)
+    backend.add_edge("node_a", "converge_node", None)
+    backend.add_edge("node_b", "converge_node", None)
+    backend.add_edge("converge_node", "node_c", None)
+    return WorkflowGraph(backend)
+
+
 def _build_intermediate_converge_graph(config: dict[str, Any] | None = None) -> WorkflowGraph:
     """Build: trigger -> [node_a, node_b]; node_a -> node_x -> converge_node; node_b -> converge_node -> node_c."""
     backend = InMemoryGraphBackend()
@@ -1313,10 +1329,14 @@ class TestConvergeAnyStrategy:
 
 
 class TestConvergeAnyFailure:
-    """Test that ANY converge fails when branch failures prevent n_required."""
+    """Test ANY converge gate evaluation when branches fail.
 
-    def test_any_converge_fails_when_failures_prevent_n_required(self) -> None:
-        """3 branches, n_required=2: node_a succeeds, node_b + node_c fail → converge fails."""
+    A failed branch counts as finished toward ``n_required``; the gate only
+    fails when the branches that can still finish cannot reach the quorum.
+    """
+
+    def test_any_converge_fires_when_failed_branches_still_meet_n_required(self) -> None:
+        """3 branches, n_required=2: node_a succeeds, node_b + node_c fail → quorum met."""
         graph = _build_three_branch_converge_graph({"strategy": "any", "n_required": 2})
         wf = _make_workflow(failed_nodes={"node_b": "error b", "node_c": "error c"})
         wf.resolver.set_namespace("node_a", {"status": "completed"})
@@ -1328,21 +1348,21 @@ class TestConvergeAnyFailure:
         is_loop_iterate = False
         result = wf._should_skip_successor(converge_node, "node_a", is_loop_iterate, pending, graph)
 
-        assert result is True
-        assert "converge_node" in wf.failed_nodes
+        assert result is False
+        assert "converge_node" not in wf.failed_nodes
         assert "converge_node" not in wf.skipped_nodes
-        assert "node_d" in wf.skipped_nodes
-        assert wf._has_unhandled_failure is True
+        assert "node_d" not in wf.skipped_nodes
+        assert wf._has_unhandled_failure is False
 
-    def test_any_converge_waits_while_branch_still_running(self) -> None:
-        """1 success, 1 failure, 1 still running → converge waits (not failed yet)."""
+    def test_any_converge_quorum_met_by_failed_branch_while_another_runs(self) -> None:
+        """1 success, 1 failure, 1 still running: the failure finishes the quorum."""
         graph = _build_three_branch_converge_graph({"strategy": "any", "n_required": 2})
         wf = _make_workflow(failed_nodes={"node_b": "error b"})
         wf.resolver.set_namespace("node_a", {"status": "completed"})
         wf.resolver.set_namespace("node_b", {"status": "failed", "error": "error b"})
         # node_c is still running (no namespace, not skipped, not failed)
 
-        assert wf._are_predecessors_complete("converge_node", graph) is False
+        assert wf._are_predecessors_complete("converge_node", graph) is True
         assert "converge_node" not in wf.failed_nodes
 
     def test_any_converge_skipped_when_all_preds_skipped_no_failures(self) -> None:
@@ -1355,39 +1375,43 @@ class TestConvergeAnyFailure:
         assert "converge_node" in wf.skipped_nodes
         assert "converge_node" not in wf.failed_nodes
 
-    def test_any_converge_excludes_failed_from_completed_count(self) -> None:
-        """Failed predecessor with namespace should NOT count as completed."""
-        graph = _build_three_branch_converge_graph({"strategy": "any", "n_required": 2})
+    def test_any_converge_includes_failed_in_completed_count(self) -> None:
+        """A failed predecessor counts toward n_required; a skipped one does not."""
+        graph = _build_three_branch_converge_graph({"strategy": "any", "n_required": 3})
         wf = _make_workflow(failed_nodes={"node_a": "error a"})
         wf.resolver.set_namespace("node_a", {"status": "failed", "error": "error a"})
         wf.resolver.set_namespace("node_b", {"status": "completed"})
         wf.resolver.set_namespace("node_c", {"status": "completed"})
 
-        # node_a is failed (not counted), node_b + node_c succeed → 2 >= 2
+        # node_a failed but is finished: 2 successes + 1 failure = 3 >= 3
         assert wf._are_predecessors_complete("converge_node", graph) is True
 
-        # Now test with n_required=3: only 2 successes < 3
+        # A skipped branch never counts: 2 finished < n_required=3
         graph2 = _build_three_branch_converge_graph({"strategy": "any", "n_required": 3})
-        wf2 = _make_workflow(failed_nodes={"node_a": "error a"})
-        wf2.resolver.set_namespace("node_a", {"status": "failed", "error": "error a"})
+        wf2 = _make_workflow(skipped_nodes={"node_a"})
         wf2.resolver.set_namespace("node_b", {"status": "completed"})
         wf2.resolver.set_namespace("node_c", {"status": "completed"})
         assert wf2._are_predecessors_complete("converge_node", graph2) is False
 
-    def test_handle_node_failure_triggers_converge_failure(self) -> None:
-        """When a branch fails and all converge predecessors are terminal, converge fails."""
+    @pytest.mark.asyncio
+    async def test_handle_node_failure_releases_converge_when_quorum_met(self) -> None:
+        """A failing last branch that completes the quorum releases the converge."""
         graph = _build_three_branch_converge_graph({"strategy": "any", "n_required": 2})
         wf = _make_workflow(failed_nodes={"node_b": "error b"})
+        wf._build_converge_branch_nodes_index(graph)
         wf.resolver.set_namespace("node_a", {"status": "completed"})
         wf.resolver.set_namespace("node_b", {"status": "failed", "error": "error b"})
 
-        error = Exception("error c")
-        wf._handle_node_failure("node_c", error, graph)
+        pending: dict[str, asyncio.Task[Any]] = {}
+        with patch.object(wf, "_execute_node", new_callable=AsyncMock):
+            wf._handle_node_failure("node_c", Exception("error c"), graph, pending)
 
-        assert "converge_node" in wf.failed_nodes
+        assert "converge_node" not in wf.failed_nodes
         assert "converge_node" not in wf.skipped_nodes
-        assert "node_d" in wf.skipped_nodes
-        assert wf._has_unhandled_failure is True
+        assert "converge_node" in pending
+        assert "node_d" not in wf.skipped_nodes
+        for task in pending.values():
+            task.cancel()
 
 
 # ---------------------------------------------------------------------------
@@ -1523,8 +1547,8 @@ class TestConvergeCofFailure:
         # CoF-failed node_b should count: completed_count = 2 (node_a + node_b) >= n_required=2
         assert wf._are_predecessors_complete("converge_node", graph) is True
 
-    def test_any_non_cof_branch_does_not_count(self) -> None:
-        """ANY strategy: non-CoF-failed branch does NOT count toward n_required."""
+    def test_any_non_cof_branch_counts_when_terminal(self) -> None:
+        """ANY strategy: a non-CoF failure is terminal and counts toward n_required."""
         graph = _build_three_branch_converge_graph({"strategy": "any", "n_required": 2})
         wf = _make_workflow()
         wf.resolver.set_namespace("node_a", {"status": "completed"})
@@ -1532,8 +1556,8 @@ class TestConvergeCofFailure:
         wf._handle_node_failure("node_b", Exception("err"), graph)
         # node_c still running
 
-        # non-CoF node_b should NOT count: completed_count = 1 (node_a) < n_required=2
-        assert wf._are_predecessors_complete("converge_node", graph) is False
+        # node_b is finished: 1 success + 1 failure = 2 >= n_required=2
+        assert wf._are_predecessors_complete("converge_node", graph) is True
 
     def test_all_converge_fires_with_only_cof_failures(self) -> None:
         """ALL strategy: converge fires when the only failures are CoF."""
@@ -1948,3 +1972,73 @@ class TestDetachInFlightPredecessors:
 
         assert "node_a" in wf._detached_nodes
         assert "node_b" not in wf._detached_nodes
+
+
+# ---------------------------------------------------------------------------
+# Tests: ANY converge counts failed branches toward n_required
+# ---------------------------------------------------------------------------
+
+
+def test_any_counts_failed_branches_toward_n_required() -> None:
+    """A failed branch is finished, so it counts toward the n_required quorum.
+
+    One succeeded and one failed predecessor satisfy n_required=2: the gate
+    counts every branch that reached a terminal state, not only the
+    successful ones.
+    """
+    graph = _build_two_branch_converge_graph({"strategy": "any", "n_required": 2})
+    wf = _make_workflow()
+    wf.resolver.set_namespace("node_a", {"status": "completed"})
+    wf.failed_nodes["node_b"] = "branch failed"
+    assert wf._are_predecessors_complete("converge_node", graph) is True
+
+
+def test_any_fires_when_a_failed_branch_meets_the_quorum() -> None:
+    """The converge fires with one failed and one succeeded branch (n_required=2).
+
+    After the succeeded branch completes, the gate is satisfied by the failed
+    sibling and releases the converge instead of failing it, so the
+    downstream node still runs.
+    """
+    graph = _build_two_branch_converge_graph({"strategy": "any", "n_required": 2})
+    converge_node = graph.get_node("converge_node")
+    wf = _make_workflow()
+    wf._build_converge_branch_nodes_index(graph)
+    wf.resolver.set_namespace("node_a", {"status": "completed"})
+    wf.resolver.set_namespace("node_b", {"status": "failed"})
+    wf.failed_nodes["node_b"] = "branch failed"
+    pending: dict[str, asyncio.Task[Any]] = {}
+    is_loop_iterate = False
+
+    result = wf._should_skip_successor(converge_node, "node_a", is_loop_iterate, pending, graph)
+
+    assert result is False
+    assert "converge_node" not in wf.failed_nodes
+    assert "converge_node" not in wf.skipped_nodes
+    assert "node_c" not in wf.skipped_nodes
+
+
+@pytest.mark.asyncio
+async def test_any_fires_when_the_last_branch_fails() -> None:
+    """A branch failing last completes the quorum; the waiting converge must run.
+
+    Scheduling a waiting converge is normally driven by a predecessor
+    completing. When the last missing branch fails instead, that failure is
+    the only event left to release the converge.
+    """
+    graph = _build_two_branch_converge_graph({"strategy": "any", "n_required": 2})
+    wf = _make_workflow()
+    wf._build_converge_branch_nodes_index(graph)
+    wf.resolver.set_namespace("node_a", {"status": "completed"})
+    pending: dict[str, asyncio.Task[Any]] = {}
+
+    with patch.object(wf, "_execute_node", new_callable=AsyncMock):
+        wf._handle_node_failure("node_b", Exception("branch failed"), graph, pending)
+
+    assert "node_b" in wf.failed_nodes
+    assert "converge_node" not in wf.failed_nodes
+    assert "converge_node" in pending
+    assert "converge_node" not in wf.skipped_nodes
+    assert "node_c" not in wf.skipped_nodes
+    for task in pending.values():
+        task.cancel()
