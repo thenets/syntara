@@ -27,6 +27,7 @@ from syntara.workflows.models.validation_finding import (
     ValidationResult,
     ValidationSeverity,
 )
+from syntara.workflows.validators.condition_expressions import check_condition_expressions
 from syntara.workflows.validators.template_expressions import check_template_expressions
 
 _SCHEMA_DIR = SCHEMA_DIR / "workflows" / "v2"
@@ -688,6 +689,7 @@ class WorkflowValidator:
                 )
             )
             findings.extend(check_template_expressions(workflow_definition, node_ids))
+            findings.extend(check_condition_expressions(workflow_definition, node_ids))
 
         findings.extend(collect_scheduled_trigger_config_findings(workflow_definition))
 
@@ -765,5 +767,6 @@ class WorkflowValidator:
 
     def _validate_template_expressions(self, workflow_definition: dict[str, Any], node_ids: set[str]) -> None:
         findings = check_template_expressions(workflow_definition, node_ids)
+        findings.extend(check_condition_expressions(workflow_definition, node_ids))
         if findings:
             raise SafeValueError(findings[0].message)

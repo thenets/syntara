@@ -335,6 +335,29 @@ def safe_eval_with_namespace(expression: str, namespace: dict[str, Any]) -> bool
         True
 
     """
+    result = _eval_node(parse_condition_expression(expression).body, namespace)
+    return bool(result)
+
+
+def parse_condition_expression(expression: str) -> ast.Expression:
+    """Validate and parse a condition expression without evaluating it.
+
+    Runs the exact preprocessing ``safe_eval_with_namespace`` applies —
+    operator translation, ``${...}`` stripping, and complexity limits — and
+    returns the parsed expression tree. Definition-time validation reuses
+    this so a condition that cannot be parsed here is also rejected before
+    the workflow can run.
+
+    Args:
+        expression: Boolean expression like "${status} == 'completed'" or "status == 'completed'"
+
+    Returns:
+        Parsed expression tree (``ast.parse`` result in eval mode)
+
+    Raises:
+        ValueError: Empty expression, limit exceeded, or invalid expression syntax
+
+    """
     if not expression or not expression.strip():
         msg = "Empty expression"
         raise ValueError(msg)
@@ -379,8 +402,7 @@ def safe_eval_with_namespace(expression: str, namespace: dict[str, Any]) -> bool
     # Validate AST complexity after parsing (defense in depth)
     _validate_ast_complexity(tree)
 
-    result = _eval_node(tree.body, namespace)
-    return bool(result)
+    return tree
 
 
 def _eval_variable(node: ast.Name, namespace: dict[str, Any]) -> Any:  # noqa: ANN401
