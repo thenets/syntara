@@ -164,6 +164,9 @@ class TestAuditMiddlewareBasic:
         fastapi_app = _make_fastapi_app()
         middleware = AuditMiddleware(app, fastapi_app)
 
+        # The snapshot is built lazily; trigger it the same way a request does
+        middleware._get_context_routes()
+
         # Verify that _context_routes only contains routes with context ID params
         # Based on _make_fastapi_app(), we have:
         # - /api/v1/workflows/{workflow_id} - has workflow_id ✓
@@ -176,7 +179,7 @@ class TestAuditMiddlewareBasic:
         # - /custom-endpoint - no context IDs ✗
         # - /api/v1/auth - no context IDs ✗
 
-        context_route_paths = {route.path for route in middleware._context_routes}
+        context_route_paths = {route.path for route in middleware._get_context_routes()}
 
         # Routes with context IDs should be present
         assert "/api/v1/workflows/{workflow_id}" in context_route_paths
@@ -189,8 +192,8 @@ class TestAuditMiddlewareBasic:
         assert "/metrics" not in context_route_paths
 
         # Verify the optimization: should have 3 context routes, not all 9 routes
-        assert len(middleware._context_routes) == 3
-        assert len(fastapi_app.router.routes) > len(middleware._context_routes)
+        assert len(middleware._get_context_routes()) == 3
+        assert len(fastapi_app.router.routes) > len(middleware._get_context_routes())
 
     @pytest.mark.asyncio
     async def test_emits_single_request_completed_event(self) -> None:
@@ -1105,6 +1108,56 @@ class TestAuditMiddlewareContextIds:
         assert events[0].workflow_id is None
         assert events[0].execution_id is None
         assert events[0].activity_id is None
+
+    @pytest.mark.asyncio
+    async def test_workflow_id_resolved_when_routes_registered_after_construction(self) -> None:
+        """Context IDs are resolved even when routes are registered after the middleware is built.
+
+        The live app registers its middleware at import time but discovers and
+        includes routers during lifespan startup, so the route snapshot must be
+        taken lazily — never at construction time.
+        """
+        # Construct the middleware against an app with no routes yet,
+        # mirroring the live app's middleware-before-routers ordering.
+        fastapi_app = FastAPI()
+        app = _make_app(status_code=200)
+        middleware = AuditMiddleware(app, fastapi_app)
+
+        @fastapi_app.get("/api/v1/workflows/{workflow_id}")
+        async def get_workflow(workflow_id: str) -> dict[str, str]:
+            return {"workflow_id": workflow_id}
+
+        # Routers are now registered, as happens by the end of lifespan startup.
+        wf_id = uuid4()
+        scope = _make_scope(path=f"/api/v1/workflows/{wf_id}")
+        with patch(_EMIT_PATCH) as mock_emit:
+            await middleware(scope, AsyncMock(), AsyncMock())
+
+        events = _get_audit_events(mock_emit, "request_completed")
+        assert len(events) == 1
+        assert events[0].workflow_id == wf_id
+
+    @pytest.mark.asyncio
+    async def test_execution_and_activity_ids_resolved_when_routes_registered_after_construction(self) -> None:
+        """Execution and activity IDs resolve when routes arrive after construction."""
+        fastapi_app = FastAPI()
+        app = _make_app(status_code=200)
+        middleware = AuditMiddleware(app, fastapi_app)
+
+        @fastapi_app.get("/api/v1/executions/{execution_id}/activities/{activity_id}/signal")
+        async def signal_activity(execution_id: str, activity_id: str) -> dict[str, str]:
+            return {"execution_id": execution_id, "activity_id": activity_id}
+
+        exec_id = uuid4()
+        activity_id = "my-activity"
+        scope = _make_scope(path=f"/api/v1/executions/{exec_id}/activities/{activity_id}/signal")
+        with patch(_EMIT_PATCH) as mock_emit:
+            await middleware(scope, AsyncMock(), AsyncMock())
+
+        events = _get_audit_events(mock_emit, "request_completed")
+        assert len(events) == 1
+        assert events[0].execution_id == exec_id
+        assert events[0].activity_id == activity_id
 
     @pytest.mark.asyncio
     async def test_empty_fastapi_app_no_routes(self) -> None:
