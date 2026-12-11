@@ -140,6 +140,7 @@ class WorkflowApprovalMixin:
     loop_body_map: dict[str, str]
     node_control_data: dict[str, dict[str, Any]]
     _detached_nodes: set[str]
+    _timeout_tasks: dict[str, asyncio.Task[Any]]
     _TEMPORAL_MARGIN: ClassVar[int]
 
     # Provided by OrchestratorWorkflow; declared here for mypy only. Deliberately
@@ -223,14 +224,29 @@ class WorkflowApprovalMixin:
         for node_id in detached_approval_ids:
             await self._fail_detached_approval_activity(node_id)
 
-    async def _fail_detached_approval_activity(self, node_id: str) -> None:
-        """Best-effort fail the async APPROVAL activity for a single detached node."""
-        activity_id = self._approval_activity_id(node_id)
+    async def _fail_detached_approval_activity(
+        self,
+        node_id: str,
+        *,
+        approval_activity_id: str | None = None,
+        local_activity_id: str | None = None,
+    ) -> None:
+        """Best-effort fail the async APPROVAL activity for a single detached node.
+
+        ``approval_activity_id`` must be passed by callers that captured the ID
+        earlier: a detached loop-body approval keeps the ID of the iteration it
+        was scheduled in, while loop control data may have advanced since.
+        ``local_activity_id`` must be passed by callers running this outside the
+        end-of-workflow sweep so the two cleanups of the same node never share
+        one Temporal activity ID.
+        """
+        approval_id = approval_activity_id or self._approval_activity_id(node_id)
+        cleanup_id = local_activity_id or f"__internal__fail_detached_approval_{approval_id}"
         try:
             await workflow.execute_local_activity(
                 fail_detached_approval_activity,
-                args=[workflow.info().workflow_id, workflow.info().run_id, activity_id],
-                activity_id=f"__internal__fail_detached_approval_{activity_id}",
+                args=[workflow.info().workflow_id, workflow.info().run_id, approval_id],
+                activity_id=cleanup_id,
                 start_to_close_timeout=timedelta(seconds=DEFAULT_ACTIVITY_TIMEOUT_SECONDS),
                 retry_policy=RetryPolicy(maximum_attempts=1),
             )
@@ -239,6 +255,57 @@ class WorkflowApprovalMixin:
                 "Failed to fail detached approval activity (best-effort): node_id=%s",
                 node_id,
             )
+
+    def _schedule_superseded_approval_expiry(
+        self,
+        converge_node_id: str,
+        detached_node_ids: list[str],
+        graph: "WorkflowGraph",
+    ) -> None:
+        """Schedule cleanup for approval nodes a satisfied gate has just detached.
+
+        The gate no longer waits on the superseded branches, but their approval
+        requests stay pending — and remain decidable through the API — for the
+        rest of the decision window. Expire each one now and fail its waiting
+        Temporal activity so it resolves immediately instead of only when the
+        workflow completes.
+
+        The approval activity ID is captured while scheduling: a detached
+        loop-body approval keeps the ID of the iteration it was scheduled in,
+        and loop control data may have advanced by the time the cleanup runs.
+        """
+        for node_id in sorted(detached_node_ids):
+            if graph.get_node(node_id).type != NodeType.APPROVAL:
+                continue
+            approval_activity_id = self._approval_activity_id(node_id)
+            task_key = f"expire-superseded-approval:{approval_activity_id}"
+            if task_key in self._timeout_tasks:
+                continue
+            self._timeout_tasks[task_key] = asyncio.create_task(
+                self._expire_superseded_approvals(converge_node_id, node_id, approval_activity_id)
+            )
+
+    async def _expire_superseded_approvals(
+        self,
+        converge_node_id: str,
+        node_id: str,
+        approval_activity_id: str,
+    ) -> None:
+        """Expire a superseded branch's pending approvals, then fail its waiting activity.
+
+        Cleanup activity IDs embed the converge node so they never collide with
+        the end-of-workflow sweep over the same detached nodes, which schedules
+        its own activities for them.
+        """
+        await self._expire_approvals(
+            node_id,
+            activity_id=f"__internal__expire_superseded_{converge_node_id}_{approval_activity_id}",
+        )
+        await self._fail_detached_approval_activity(
+            node_id,
+            approval_activity_id=approval_activity_id,
+            local_activity_id=f"__internal__fail_detached_{converge_node_id}_{approval_activity_id}",
+        )
 
     async def _cancel_approval_requests(self) -> None:
         """Best-effort cancel all pending approval requests when workflow is cancelled.
