@@ -7,6 +7,7 @@ These are used by V2 workflow activities for config validation.
 import json
 import re
 import uuid
+from collections.abc import Sequence
 from enum import Enum, IntEnum, StrEnum
 from typing import Annotated, Any, ClassVar, Literal
 from urllib.parse import urlparse
@@ -903,11 +904,46 @@ class SwitchCase(BaseModel):
     condition: str = Field(min_length=1, description="Boolean expression to evaluate")
 
 
+# The switch activity routes unmatched values here when default_port is unset.
+SWITCH_DEFAULT_PORT = "default"
+
+
+def find_case_port_conflict(case_ports: Sequence[str], default_port: str | None) -> str | None:
+    """Return an error message when switch case ports collide, or None when they are safe.
+
+    Mirrors the switch activity's runtime port checks: duplicate case ports make
+    several edges match the same port, and a case port equal to the effective
+    default makes the case edge and the default edge share one from_port —
+    both schedule more than one downstream branch.
+    """
+    seen: set[str] = set()
+    for port in case_ports:
+        if port in seen:
+            return f"Duplicate case ports in switch parameters: '{port}'"
+        seen.add(port)
+    effective_default = default_port if default_port else SWITCH_DEFAULT_PORT
+    if effective_default in seen:
+        return f"Case port '{effective_default}' conflicts with default_port"
+    return None
+
+
 class SwitchNodeParameters(BaseModel):
     """Parameters for switch (multi-branch) control nodes."""
 
     cases: list[SwitchCase] = Field(min_length=1, description="Ordered list of cases")
     default_port: str | None = Field(default=None, description="Port to route to when no case matches")
+
+    @model_validator(mode="after")
+    def validate_case_ports(self) -> "SwitchNodeParameters":
+        """Reject duplicate case ports and case ports equal to the effective default.
+
+        Both configurations schedule more than one downstream branch at
+        runtime, so they are rejected here to fail at definition time.
+        """
+        conflict = find_case_port_conflict([case.port for case in self.cases], self.default_port)
+        if conflict:
+            raise ValueError(conflict)
+        return self
 
 
 class ConvergeNodeParameters(BaseModel):

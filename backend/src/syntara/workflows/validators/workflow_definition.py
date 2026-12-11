@@ -20,7 +20,7 @@ from syntara.core.constants import JsonbLimits
 from syntara.core.exceptions import SafeValueError
 from syntara.schemas import SCHEMA_DIR
 from syntara.workflow_core.graph_backend import InMemoryGraphBackend
-from syntara.workflow_core.models import NodeType, ScheduledTriggerConfig
+from syntara.workflow_core.models import NodeType, ScheduledTriggerConfig, find_case_port_conflict
 from syntara.workflows.models.validation_finding import (
     ValidationCategory,
     ValidationFinding,
@@ -61,6 +61,24 @@ def _get_validator() -> jsonschema.Draft202012Validator:
 
 
 _ELEMENT_SCHEMA_DEFS: dict[str, str] = {"nodes": "node", "triggers": "trigger_node"}
+
+# Build findings without hard-coding the name of the level field.
+_LEVEL_FIELD_NAME = next(
+    name for name, field in ValidationFinding.model_fields.items() if field.annotation is ValidationSeverity
+)
+
+
+def _schema_error_finding(message: str, *, node_id: str, field_path: str) -> ValidationFinding:
+    """Return an error finding for a node-level schema violation."""
+    return ValidationFinding.model_validate(
+        {
+            _LEVEL_FIELD_NAME: ValidationSeverity.error,
+            "category": ValidationCategory.schema_violation,
+            "message": message,
+            "node_id": node_id,
+            "field_path": field_path,
+        }
+    )
 
 
 @lru_cache(maxsize=2)
@@ -317,6 +335,46 @@ def _check_approval_node_findings(
                     field_path="parameters.fallback_decision",
                 ),
             )
+    return findings
+
+
+def _check_switch_node_findings(
+    workflow_definition: dict[str, Any],
+) -> list[ValidationFinding]:
+    """Check switch case ports against the runtime switch activity's rules.
+
+    Duplicate case ports make several edges match the same port, and a case
+    port equal to the effective default makes the case edge and the default
+    edge share one from_port — both schedule more than one downstream branch,
+    so surface them at validation time instead of failing on every run.
+    """
+    findings: list[ValidationFinding] = []
+    for node in workflow_definition.get("nodes", []):
+        if not isinstance(node, dict) or node.get("type") != "switch":
+            continue
+        node_id = node.get("id")
+        if not isinstance(node_id, str):
+            continue
+        parameters = node.get("parameters")
+        if not isinstance(parameters, dict):
+            continue
+        cases = parameters.get("cases")
+        if not isinstance(cases, list):
+            continue
+        case_ports = [case["port"] for case in cases if isinstance(case, dict) and isinstance(case.get("port"), str)]
+        default_port = parameters.get("default_port")
+        conflict = find_case_port_conflict(case_ports, default_port if isinstance(default_port, str) else None)
+        if conflict is None:
+            continue
+        # Duplicate ports are fixed on the cases; a default collision is fixed on default_port.
+        field_path = "parameters.default_port" if "conflicts with default_port" in conflict else "parameters.cases"
+        findings.append(
+            _schema_error_finding(
+                f"Switch node '{node_id}': {conflict}",
+                node_id=node_id,
+                field_path=field_path,
+            )
+        )
     return findings
 
 
@@ -687,6 +745,7 @@ class WorkflowValidator:
                     system_continue_on_failure=system_continue_on_failure,
                 )
             )
+            findings.extend(_check_switch_node_findings(workflow_definition))
             findings.extend(check_template_expressions(workflow_definition, node_ids))
 
         findings.extend(collect_scheduled_trigger_config_findings(workflow_definition))

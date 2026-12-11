@@ -1284,6 +1284,101 @@ class TestScheduledTriggerConfigFindings:
         assert all(f.field_path == "parameters.timezone" for f in scheduled)
 
 
+def _switch_port_definition(
+    cases: list[dict[str, Any]],
+    default_port: str | None = None,
+) -> dict[str, Any]:
+    """Build a minimal workflow whose switch node routes to two branch scripts."""
+    parameters: dict[str, Any] = {"cases": cases}
+    if default_port is not None:
+        parameters["default_port"] = default_port
+    return {
+        "schema_version": "2.1.0",
+        "name": "switch-port-test",
+        "triggers": [{"id": "t1", "type": "manual_trigger", "parameters": {}}],
+        "nodes": [
+            {"id": "switch_1", "name": "Branch", "type": "switch", "parameters": parameters},
+            {"id": "branch_a", "type": "script_python", "parameters": {"code": "pass"}},
+            {"id": "branch_b", "type": "script_python", "parameters": {"code": "pass"}},
+        ],
+        "edges": [
+            {"from": "t1", "to": "switch_1"},
+            {"from": "switch_1", "to": "branch_a", "from_port": "case_0"},
+            {"from": "switch_1", "to": "branch_b", "from_port": "case_1"},
+        ],
+    }
+
+
+def _switch_cases(*ports: str) -> list[dict[str, Any]]:
+    """One case per port, each with a label and condition as the node schema requires."""
+    return [{"port": port, "label": f"Case {index}", "condition": "1 == 1"} for index, port in enumerate(ports)]
+
+
+def test_validate_rejects_duplicate_switch_case_ports(validator: WorkflowValidator) -> None:
+    """Two cases routing to the same port would schedule both downstream branches."""
+    result = validator.collect_findings(_switch_port_definition(_switch_cases("case_0", "case_0")))
+    assert result.is_valid is False
+    port_errors = [f for f in result.findings if f.node_id == "switch_1"]
+    assert len(port_errors) == 1
+    assert "Duplicate case ports" in port_errors[0].message
+    assert "'case_0'" in port_errors[0].message
+    assert port_errors[0].field_path == "parameters.cases"
+
+
+def test_validate_rejects_switch_case_port_matching_explicit_default(validator: WorkflowValidator) -> None:
+    """A case sharing the explicit default port runs the case and default branches together."""
+    result = validator.collect_findings(_switch_port_definition(_switch_cases("case_0"), default_port="case_0"))
+    assert result.is_valid is False
+    port_errors = [f for f in result.findings if f.node_id == "switch_1"]
+    assert len(port_errors) == 1
+    assert "conflicts with default_port" in port_errors[0].message
+    assert "'case_0'" in port_errors[0].message
+    assert port_errors[0].field_path == "parameters.default_port"
+
+
+def test_validate_rejects_switch_case_port_matching_implicit_default(validator: WorkflowValidator) -> None:
+    """Unset default_port still routes unmatched values to 'default' at runtime."""
+    result = validator.collect_findings(_switch_port_definition(_switch_cases("default", "case_1")))
+    assert result.is_valid is False
+    port_errors = [f for f in result.findings if f.node_id == "switch_1"]
+    assert len(port_errors) == 1
+    assert "conflicts with default_port" in port_errors[0].message
+    assert "'default'" in port_errors[0].message
+    assert port_errors[0].field_path == "parameters.default_port"
+
+
+def test_validate_allows_switch_with_unique_case_ports(validator: WorkflowValidator) -> None:
+    """Distinct case ports plus a distinct default port stay valid."""
+    result = validator.collect_findings(
+        _switch_port_definition(_switch_cases("case_0", "case_1"), default_port="fallback")
+    )
+    assert result.error_count == 0
+
+
+def test_validate_flags_only_the_switch_with_colliding_ports(validator: WorkflowValidator) -> None:
+    """With two switch nodes, only the one with colliding ports is flagged."""
+    definition = _switch_port_definition(_switch_cases("case_0", "case_0"))
+    definition["nodes"].append(
+        {
+            "id": "switch_2",
+            "name": "Clean",
+            "type": "switch",
+            "parameters": {"cases": _switch_cases("way_a", "way_b")},
+        }
+    )
+    definition["nodes"].append({"id": "branch_c", "type": "script_python", "parameters": {"code": "pass"}})
+    definition["edges"].extend(
+        [
+            {"from": "branch_a", "to": "switch_2"},
+            {"from": "switch_2", "to": "branch_c", "from_port": "way_a"},
+        ]
+    )
+    result = validator.collect_findings(definition)
+    port_errors = [f for f in result.findings if "case ports" in f.message or "default_port" in f.message]
+    assert len(port_errors) == 1
+    assert port_errors[0].node_id == "switch_1"
+
+
 class TestBestBranchMessages:
     """Direct tests for _best_branch_messages edge cases."""
 
