@@ -1369,3 +1369,90 @@ class TestWebhookServiceAccountSchemaFindings:
         sa_errors = [f for f in result.findings if f.field_path == "parameters.authorized_service_account_ids"]
         assert len(sa_errors) == 1
         assert sa_errors[0].node_id == "eda_trigger_1"
+
+
+def _retry_policy_definition(retry_policy: dict[str, Any]) -> dict[str, Any]:
+    """Minimal workflow whose http_request node carries the given retry_policy."""
+    return {
+        "schema_version": "2.1.0",
+        "name": "retry-policy-test",
+        "triggers": [{"id": "t1", "type": "manual_trigger", "parameters": {}}],
+        "nodes": [
+            {
+                "id": "n1",
+                "type": "http_request",
+                "parameters": {"method": "GET", "url": "https://example.com"},
+                "settings": {"retry_policy": retry_policy},
+            }
+        ],
+        "edges": [{"from": "t1", "to": "n1"}],
+    }
+
+
+_RETRY_FIELD_PATH = "settings.retry_policy.initial_interval"
+
+
+def test_retry_policy_initial_above_default_max_is_flagged(validator: WorkflowValidator) -> None:
+    """collect_findings rejects a retry initial interval above the resolved cap.
+
+    Unset node fields resolve against the operator-configured interval
+    defaults, so the cross-check must see the same effective values the engine
+    will use at dispatch time. Per-field minimums alone accept combinations
+    that break activity scheduling.
+    """
+    result = validator.collect_findings(_retry_policy_definition({"initial_interval": 61}))
+    assert result.is_valid is False
+    flagged = [f for f in result.findings if f.field_path == _RETRY_FIELD_PATH]
+    assert len(flagged) == 1
+    assert flagged[0].node_id == "n1"
+    assert "initial_interval" in flagged[0].message
+    assert "max_interval" in flagged[0].message
+
+
+def test_retry_policy_initial_above_explicit_max_is_flagged(validator: WorkflowValidator) -> None:
+    result = validator.collect_findings(_retry_policy_definition({"initial_interval": 10, "max_interval": 5}))
+    assert result.is_valid is False
+    flagged = [f for f in result.findings if f.field_path == _RETRY_FIELD_PATH]
+    assert len(flagged) == 1
+    assert flagged[0].node_id == "n1"
+
+
+def test_retry_policy_raised_operator_max_accepts_larger_initial(validator: WorkflowValidator) -> None:
+    result = validator.collect_findings(
+        _retry_policy_definition({"initial_interval": 61}),
+        system_retry_intervals=(1, 120),
+    )
+    assert result.is_valid is True
+    assert result.findings == []
+
+
+def test_retry_policy_operator_initial_above_node_max_is_flagged(validator: WorkflowValidator) -> None:
+    result = validator.collect_findings(
+        _retry_policy_definition({"max_interval": 5}),
+        system_retry_intervals=(10, 60),
+    )
+    assert result.is_valid is False
+    flagged = [f for f in result.findings if f.field_path == _RETRY_FIELD_PATH]
+    assert len(flagged) == 1
+    assert flagged[0].node_id == "n1"
+
+
+def test_retry_policy_equal_intervals_pass(validator: WorkflowValidator) -> None:
+    result = validator.collect_findings(_retry_policy_definition({"initial_interval": 60, "max_interval": 60}))
+    assert result.is_valid is True
+
+
+def test_retry_policy_only_misconfigured_node_is_flagged(validator: WorkflowValidator) -> None:
+    definition = _retry_policy_definition({"initial_interval": 61})
+    definition["nodes"].append(
+        {
+            "id": "n2",
+            "type": "http_request",
+            "parameters": {"method": "POST", "url": "https://example.com"},
+            "settings": {"retry_policy": {"initial_interval": 30}},
+        }
+    )
+    definition["edges"].append({"from": "n1", "to": "n2"})
+    result = validator.collect_findings(definition)
+    flagged = [f for f in result.findings if f.field_path == _RETRY_FIELD_PATH]
+    assert [f.node_id for f in flagged] == ["n1"]

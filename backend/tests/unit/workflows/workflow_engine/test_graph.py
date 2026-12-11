@@ -532,3 +532,35 @@ class TestWorkflowGraphEdgeWrappers:
     def test_get_outgoing_edges_empty_for_leaf(self) -> None:
         graph = WorkflowGraph.from_dict(_simple_workflow())
         assert graph.get_outgoing_edges("action_a") == []
+
+
+# ---------------------------------------------------------------------------
+# RetryPolicyParameters interval ordering
+# ---------------------------------------------------------------------------
+
+
+def test_retry_policy_initial_above_max_rejected() -> None:
+    """A retry policy with initial_interval greater than max_interval is rejected at parse time.
+
+    The engine passes these values straight into the activity retry policy, so
+    an inverted interval pair must fail during settings parsing rather than
+    break activity scheduling later.
+    """
+    with pytest.raises(ValidationError, match="initial_interval"):
+        _parse_node_settings("http_request", {"retry_policy": {"initial_interval": 10, "max_interval": 5}})
+
+
+def test_retry_policy_equal_intervals_accepted() -> None:
+    settings = _parse_node_settings("http_request", {"retry_policy": {"initial_interval": 60, "max_interval": 60}})
+    assert isinstance(settings, NodeSettingsFull)
+    assert settings.retry_policy is not None
+    assert settings.retry_policy.initial_interval == 60
+    assert settings.retry_policy.max_interval == 60
+
+
+def test_retry_policy_initial_without_max_accepted() -> None:
+    settings = _parse_node_settings("http_request", {"retry_policy": {"initial_interval": 120}})
+    assert isinstance(settings, NodeSettingsFull)
+    assert settings.retry_policy is not None
+    assert settings.retry_policy.initial_interval == 120
+    assert settings.retry_policy.max_interval is None

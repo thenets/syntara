@@ -50,7 +50,11 @@ from syntara.workflows.models import (
 from syntara.workflows.models.execution import ExecutionRead, TestExecutionCreate
 from syntara.workflows.models.workflow_definition import WorkflowDefinition
 from syntara.workflows.services import ExecutionService, WorkflowService
-from syntara.workflows.validators import get_system_continue_on_failure, workflow_validator
+from syntara.workflows.validators import (
+    get_system_continue_on_failure,
+    get_system_retry_intervals,
+    workflow_validator,
+)
 
 
 def _has_validation_issues(result: ValidationResult) -> bool:
@@ -256,9 +260,11 @@ async def validate_workflow_definition(
     data with no workflow_id or project_id in scope to authorize against.
     """
     system_cof = await get_system_continue_on_failure()
+    system_retry_intervals = await get_system_retry_intervals()
     result = workflow_validator.collect_findings(
         request.workflow_definition,
         system_continue_on_failure=system_cof,
+        system_retry_intervals=system_retry_intervals,
     )
     if not result.is_valid:
         raise WorkflowDefinitionInvalidError(result)

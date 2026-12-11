@@ -301,6 +301,24 @@ class RetryPolicyParameters(BaseModel):
         default=None, ge=1.0, description="Multiplier per retry. 1.0 = fixed, >1.0 = exponential."
     )
 
+    @model_validator(mode="after")
+    def _validate_interval_order(self) -> "RetryPolicyParameters":
+        """Reject an initial interval greater than the maximum interval.
+
+        The runtime derives the activity retry policy from these values, and an
+        inverted pair breaks activity scheduling. Unset fields are left alone
+        here; they resolve against catalog defaults and are cross-checked at
+        resolution time.
+        """
+        if (
+            self.initial_interval is not None
+            and self.max_interval is not None
+            and self.initial_interval > self.max_interval
+        ):
+            msg = "initial_interval must not be greater than max_interval"
+            raise SafeValueError(msg)
+        return self
+
 
 class NodeSettingsBase(BaseModel):
     """Base node settings — no user-configurable fields."""
