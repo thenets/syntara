@@ -18,7 +18,9 @@ from syntara.agent_orchestrator.audit.invocation_lifecycle import (
     InvocationLifecycleHandler,
 )
 from syntara.agent_orchestrator.exceptions import (
+    CredentialResolutionError,
     InvocationCancelledError,
+    LLMConfigurationError,
     ToolDiscoveryError,
     ToolSelectionUnavailableError,
 )
@@ -26,7 +28,7 @@ from syntara.agent_orchestrator.executor.invocation_executor import InvocationEx
 from syntara.agent_orchestrator.models import Invocation, InvocationStatus
 from syntara.audit.dispatcher import AuditEventDispatcher
 from syntara.audit.events.function_execution import FunctionExecutionEvent, FunctionExecutionHandler
-from syntara.audit.models.audit_event import AuditEvent, EventCategory, EventStatus
+from syntara.audit.models.audit_event import AuditEvent, EventCategory, EventSeverity, EventStatus
 from syntara.core.config.base import Settings
 from syntara.core.models.principal import PrincipalType, service_principal_id
 from syntara.core.models.user import User
@@ -594,6 +596,82 @@ class TestInvocationExecutorLifecycleEvents:
         assert len(lifecycle_events) == 1
         assert lifecycle_events[0].event_action == "invocation_running"
         mock_failure_signal.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "init_error",
+        [
+            LLMConfigurationError("LLM model 'b07ec0de-0000-4000-8000-000000000000' not found."),
+            CredentialResolutionError("Credential 'b07ec0de-0000-4000-8000-000000000000' not found."),
+        ],
+        ids=["llm_configuration_error", "credential_resolution_error"],
+    )
+    async def test_init_failure_emits_failed_event_and_propagates_error(self, init_error: Exception) -> None:
+        """LLM/credential failure during init emits a FAILED lifecycle event and propagates.
+
+        The error must reach the caller so the executing workflow fails instead of
+        completing and being audited as a success.
+        """
+        execution_id = uuid4()
+        request_id = uuid4()
+        user = _make_user()
+
+        invocation = _make_invocation(
+            created_by=user.id,
+            context_data={"execution_id": str(execution_id), "metadata": {"request_id": str(request_id)}},
+        )
+
+        mock_session = AsyncMock()
+
+        def session_get_side_effect(model_class: type, _: object) -> object:
+            if model_class == Invocation:
+                return invocation
+            if model_class == User:
+                return user
+            return None
+
+        mock_session.get.side_effect = session_get_side_effect
+
+        mock_exec_result = Mock()
+        mock_exec_result.rowcount = 1
+        mock_session.exec = AsyncMock(return_value=mock_exec_result)
+        mock_session.commit = AsyncMock()
+
+        @asynccontextmanager
+        async def mock_session_context() -> AsyncGenerator[AsyncSession, None]:
+            yield mock_session
+
+        executor = InvocationExecutor()
+
+        with (
+            patch("syntara.audit.emitter._do_emit_audit_event") as mock_do_emit,
+            patch.object(executor, "get_async_session_context", side_effect=lambda: mock_session_context()),
+            patch.object(executor, "_check_cancel_key", new_callable=AsyncMock),
+            patch.object(executor, "_validate_credentials_eagerly", new_callable=AsyncMock, side_effect=init_error),
+            patch(
+                "syntara.agent_orchestrator.executor.invocation_executor.WorkflowSignalClient.send_failure_signal",
+                new_callable=AsyncMock,
+            ),
+            pytest.raises(type(init_error)) as exc_info,
+        ):
+            await executor.execute_invocation(invocation_id=invocation.id)
+
+        assert exc_info.value is init_error
+
+        events: list[AuditEvent] = [call.args[0] for call in mock_do_emit.call_args_list]
+        lifecycle_events = [e for e in events if e.event_action == "invocation_failed"]
+        assert len(lifecycle_events) == 1
+
+        failed_event = lifecycle_events[0]
+        assert failed_event.event_severity == EventSeverity.ERROR
+        assert failed_event.event_status == EventStatus.ERROR
+        assert failed_event.structured_data.invocation_status == InvocationStatus.FAILED  # type: ignore[attr-defined]
+        assert failed_event.structured_data.error_type == type(init_error).__name__  # type: ignore[attr-defined]
+        assert failed_event.execution_id == execution_id
+        assert failed_event.structured_data.request_id == str(request_id)  # type: ignore[attr-defined]
+        assert failed_event.actor_id == user.id
+        assert failed_event.actor_username == user.username
+        assert failed_event.actor_type == PrincipalType.USER
 
     @pytest.mark.asyncio
     async def test_invocation_lifecycle_events_includes_context_identifiers(self) -> None:

@@ -71,13 +71,22 @@ async def _run_invocation_execution(operation_input: InvocationExecutionInput) -
             actor_type=PrincipalType(actor_type) if actor_type else None,
         )
 
-    from syntara.agent_orchestrator.exceptions import InvocationCancelledError  # noqa: PLC0415
+    from syntara.agent_orchestrator.exceptions import (  # noqa: PLC0415
+        CredentialResolutionError,
+        InvocationCancelledError,
+        LLMConfigurationError,
+    )
 
     executor = InvocationExecutor()
     try:
         await executor.execute_invocation(UUID(invocation_id), actor_context=actor_context)
     except InvocationCancelledError as exc:
         raise ApplicationError(str(exc), type="InvocationCancelledError", non_retryable=True) from exc
+    except (LLMConfigurationError, CredentialResolutionError) as exc:
+        # Configuration problems are permanent for this invocation: a retry would
+        # re-run an invocation that is already marked FAILED. Fail non-retryably so
+        # the execution records a failed outcome.
+        raise ApplicationError(str(exc), type=type(exc).__name__, non_retryable=True) from exc
     return {"output": {"status": "completed"}}
 
 
