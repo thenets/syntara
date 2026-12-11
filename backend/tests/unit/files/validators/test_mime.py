@@ -212,6 +212,104 @@ async def test_accepts_text_plain_mime_type(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("filename", ["readme.md", "notes.markdown", "GUIDE.MD"])
+async def test_markdown_file_stored_as_text_markdown(
+    override_settings: Callable[..., AbstractContextManager[object]],
+    filename: str,
+) -> None:
+    """Test that Markdown uploads are stored as text/markdown.
+
+    libmagic never reports text/markdown, so Markdown content is detected
+    as text/plain. The validator must refine the detected type from the
+    filename extension so the pass-through MarkdownConverter is selected
+    during conversion instead of the escaping TextConverter.
+
+    Validates:
+    - .md / .markdown files detected as text/plain are stored as text/markdown
+    """
+    # Arrange
+    mock_file = make_upload_mock(
+        filename,
+        b"# Title\n\n[link](https://example.com) and *emphasis*",
+        content_type="text/markdown",
+    )
+
+    with patch("magic.from_buffer") as mock_magic:
+        mock_magic.return_value = "text/plain"
+
+        with override_settings(file_upload_allowed_mime_types=["text/plain", "text/markdown"]):
+            file_manager = FileManager()
+
+            # Act
+            result = await file_manager.validate_and_save_files([mock_file], project_id=uuid4())
+
+    # Assert
+    assert len(result) == 1
+    assert result[0].mime_type == "text/markdown"
+
+
+@pytest.mark.asyncio
+async def test_txt_file_still_stored_as_text_plain(
+    override_settings: Callable[..., AbstractContextManager[object]],
+) -> None:
+    """Test that plain-text files keep the detected text/plain type.
+
+    Validates:
+    - .txt files detected as text/plain are not refined to text/markdown
+    """
+    # Arrange - a .txt file that happens to contain markdown-looking syntax
+    mock_file = make_upload_mock(
+        "notes.txt",
+        b"# Not a heading\n\n*literal asterisks*",
+        content_type="text/plain",
+    )
+
+    with patch("magic.from_buffer") as mock_magic:
+        mock_magic.return_value = "text/plain"
+
+        with override_settings(file_upload_allowed_mime_types=["text/plain", "text/markdown"]):
+            file_manager = FileManager()
+
+            # Act
+            result = await file_manager.validate_and_save_files([mock_file], project_id=uuid4())
+
+    # Assert
+    assert len(result) == 1
+    assert result[0].mime_type == "text/plain"
+
+
+@pytest.mark.asyncio
+async def test_markdown_file_keeps_text_plain_when_markdown_not_allowed(
+    override_settings: Callable[..., AbstractContextManager[object]],
+) -> None:
+    """Test that refinement only happens when text/markdown is allowed.
+
+    Validates:
+    - A .md file is still accepted as text/plain when the allowed list
+      does not include text/markdown
+    """
+    # Arrange
+    mock_file = make_upload_mock(
+        "readme.md",
+        b"# Title\n\n[link](https://example.com)",
+        content_type="text/plain",
+    )
+
+    with patch("magic.from_buffer") as mock_magic:
+        mock_magic.return_value = "text/plain"
+
+        with override_settings(file_upload_allowed_mime_types=["text/plain"]):
+            file_manager = FileManager()
+
+            # Act
+            result = await file_manager.validate_and_save_files([mock_file], project_id=uuid4())
+
+    # Assert
+    assert len(result) == 1
+    assert result[0].mime_type == "text/plain"
+
+
+@pytest.mark.asyncio
 async def test_validates_mime_type_for_each_file(
     override_settings: Callable[..., AbstractContextManager[object]],
 ) -> None:
