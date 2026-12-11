@@ -5,6 +5,7 @@ from uuid import uuid4
 
 import pytest
 from sqlmodel.ext.asyncio.session import AsyncSession
+from temporalio.client import WorkflowExecutionStatus
 
 from syntara.agent_orchestrator.services.invocation_service import InvocationService
 from syntara.core.models import User
@@ -285,3 +286,67 @@ class TestCancelExecution:
             await service.cancel_execution(execution.id)
 
         mock_temporal.cancel_workflow.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_cancel_execution_rejects_finished_temporal_run() -> None:
+    """A cancel for a Temporal run that already finished is refused.
+
+    The execution row can still read "running" because the status
+    update happens asynchronously. The request must fail like any
+    other terminal state instead of reporting a cancel that never
+    happened, so no cancellation or lifecycle event is recorded.
+    """
+    terminal_run_statuses = [
+        (WorkflowExecutionStatus.COMPLETED, "completed"),
+        (WorkflowExecutionStatus.FAILED, "failed"),
+        (WorkflowExecutionStatus.CANCELED, "cancelled"),
+        (WorkflowExecutionStatus.TERMINATED, "cancelled"),
+    ]
+
+    for temporal_status, expected_status in terminal_run_statuses:
+        execution = _make_execution(ExecutionStatus.RUNNING)
+        mock_session = _mock_session_returning(execution)
+        mock_user = Mock(spec=User)
+
+        mock_handle = Mock()
+        mock_handle.describe = AsyncMock(return_value=Mock(status=temporal_status))
+        mock_handle.cancel = AsyncMock()
+        mock_client = Mock()
+        mock_client.get_workflow_handle = Mock(return_value=mock_handle)
+        temporal_service = TemporalExecutionService(
+            temporal_client=mock_client,
+            task_queue="test-queue",
+        )
+
+        service = ExecutionService(
+            session=mock_session,
+            user=mock_user,
+            temporal_service=temporal_service,
+        )
+
+        with (
+            patch.object(ExecutionService, "_emit_lifecycle_event") as mock_emit,
+            patch(
+                "syntara.workflows.services.execution_service.cancel_execution_plane_work_for_execution",
+                new_callable=AsyncMock,
+                return_value=[],
+            ) as mock_cancel_work,
+            patch(
+                "syntara.workflows.services.invocation_cancellation.cancel_invocations_for_execution",
+                new_callable=AsyncMock,
+                return_value=[],
+            ) as mock_cancel_invocations,
+        ):
+            with pytest.raises(ExecutionInTerminalStateError) as exc_info:
+                await service.cancel_execution(execution.id)
+
+        assert exc_info.value.execution_id == execution.id
+        assert exc_info.value.status == expected_status
+        assert exc_info.value.operation == "cancel"
+        # The run already finished on its own: nothing is cancelled and no
+        # execution_cancelled lifecycle event is recorded.
+        mock_handle.cancel.assert_not_awaited()
+        mock_emit.assert_not_called()
+        mock_cancel_work.assert_not_awaited()
+        mock_cancel_invocations.assert_not_awaited()
