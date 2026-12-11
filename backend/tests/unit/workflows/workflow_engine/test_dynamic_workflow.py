@@ -282,6 +282,105 @@ class TestLinearExecution:
 
 
 # ---------------------------------------------------------------------------
+# Tests: Node ids colliding with engine-reserved namespace scopes
+# ---------------------------------------------------------------------------
+
+
+class TestReservedScopeNodeIdCollision:
+    """Nodes whose ids collide with engine-maintained scopes must still run.
+
+    The engine publishes the selected trigger's output, execution metadata and
+    loop iteration state under the reserved scopes "trigger", "workflow_context"
+    and "loop" before any node with that id has executed. Mere existence of one
+    of those scopes must not be read as proof the colliding node already ran.
+    """
+
+    @staticmethod
+    def _build_graph(node_specs: list[tuple[str, str]], edges: list[tuple[str, str]]) -> WorkflowGraph:
+        """Build a graph from (id, type) pairs and (from, to) edges."""
+        backend = InMemoryGraphBackend()
+        for node_id, node_type in node_specs:
+            backend.add_node(node_id, {"id": node_id, "type": node_type, "parameters": {}})
+        for from_id, to_id in edges:
+            backend.add_edge(from_id, to_id, None)
+        return WorkflowGraph(backend)
+
+    def test_node_named_trigger_is_scheduled(self) -> None:
+        """A node id 'trigger' must run even though the reserved scope exists."""
+        wf = _make_workflow()
+        graph = self._build_graph(
+            [("start", "manual_trigger"), ("trigger", "script_python"), ("after", "script_python")],
+            [("start", "trigger"), ("trigger", "after")],
+        )
+        # The engine publishes the selected trigger's output under the reserved
+        # "trigger" scope; the real trigger node here is "start".
+        wf.resolver.set_namespace("trigger", {"input": "data"})
+        wf.resolver.set_namespace("start", {"input": "data"})
+        pending: dict[str, asyncio.Task[Any]] = {}
+
+        _run_schedule_successors(wf, "start", graph, pending)
+
+        assert "trigger" in pending
+        assert "trigger" not in wf.skipped_nodes
+
+        # The colliding node ran, so its own successor is scheduled normally.
+        pending.clear()
+        _run_schedule_successors(wf, "trigger", graph, pending)
+
+        assert "after" in pending
+
+    def test_node_named_workflow_context_is_scheduled(self) -> None:
+        """A node id 'workflow_context' must run despite the metadata scope."""
+        wf = _make_workflow()
+        graph = self._build_graph(
+            [("start", "manual_trigger"), ("workflow_context", "script_python")],
+            [("start", "workflow_context")],
+        )
+        # The engine seeds this scope from execution metadata before any node runs.
+        wf.resolver.set_namespace("workflow_context", {"execution": {"id": "exec-1"}})
+        wf.resolver.set_namespace("start", {})
+        pending: dict[str, asyncio.Task[Any]] = {}
+
+        _run_schedule_successors(wf, "start", graph, pending)
+
+        assert "workflow_context" in pending
+        assert "workflow_context" not in wf.skipped_nodes
+
+    def test_node_named_loop_is_scheduled_after_loop_iterations(self) -> None:
+        """A node id 'loop' must run even after loop state was published."""
+        wf = _make_workflow()
+        graph = self._build_graph(
+            [("post_loop", "script_python"), ("loop", "script_python")],
+            [("post_loop", "loop")],
+        )
+        # Any completed loop iteration publishes state under the reserved
+        # "loop" scope. "post_loop" runs after the loop, outside its body.
+        wf.resolver.set_namespace("loop", {"loop_controller": {"index": 0}})
+        wf.resolver.set_namespace("post_loop", {"result": "done"})
+        pending: dict[str, asyncio.Task[Any]] = {}
+        is_loop_iterate = False
+
+        result = wf._should_skip_successor(graph.get_node("loop"), "post_loop", is_loop_iterate, pending, graph)
+
+        assert result is False
+
+    def test_node_with_own_output_namespace_is_still_skipped(self) -> None:
+        """Only the reserved scopes are exempt; a node that truly ran is skipped."""
+        wf = _make_workflow()
+        graph = self._build_graph(
+            [("node_a", "script_python"), ("node_b", "script_python")],
+            [("node_a", "node_b")],
+        )
+        wf.resolver.set_namespace("node_b", {"result": "already ran"})
+        pending: dict[str, asyncio.Task[Any]] = {}
+        is_loop_iterate = False
+
+        result = wf._should_skip_successor(graph.get_node("node_b"), "node_a", is_loop_iterate, pending, graph)
+
+        assert result is True
+
+
+# ---------------------------------------------------------------------------
 # Tests: Fan-out (concurrent execution)
 # ---------------------------------------------------------------------------
 

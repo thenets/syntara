@@ -100,6 +100,12 @@ _SUPPORTED_SCHEMA_VERSIONS = frozenset({"2.0.0", "2.1.0"})
 _SPLIT_SCRIPT_NODE_TYPE_NAMES = frozenset({"script_python", "script_bash"})
 _FULL_WORKFLOW_DEFINITION_VALIDATION_PATCH = "full-workflow-definition-validation"
 
+# Namespace scopes the engine maintains itself: the selected trigger's output
+# ("trigger"), execution metadata ("workflow_context") and per-loop iteration
+# state ("loop"). They exist or appear before any node with a colliding id has
+# run, so their presence must not be read as "this node already executed".
+_ENGINE_RESERVED_NAMESPACES = frozenset({"trigger", "workflow_context", "loop"})
+
 
 def _use_full_workflow_definition_validation() -> bool:
     """Return True for new executions and False during pre-patch replay."""
@@ -1132,7 +1138,12 @@ class OrchestratorWorkflow(WorkflowRetryMixin, WorkflowConvergeMixin, WorkflowAp
             node_id in self.skipped_nodes
             or node_id in pending_tasks
             or (
+                # Namespace presence means "already executed" only for node
+                # output scopes. Reserved engine scopes (trigger output,
+                # execution metadata, loop state) can pre-exist a node with
+                # the same id, which must still run.
                 self.resolver.has_namespace(node_id)
+                and node_id not in _ENGINE_RESERVED_NAMESPACES
                 and not is_loop_iterate
                 and completed_node_id not in self.loop_body_map
             )
