@@ -16,7 +16,7 @@ from temporalio.exceptions import ApplicationError
 from temporalio.service import RPCError, RPCStatusCode
 
 from syntara.core.exceptions import SafeValueError
-from syntara.workflow_core.models import ActivityName, NodeType
+from syntara.workflow_core.models import ActivityName, NodeType, WorkflowTerminalStatus
 from syntara.workflow_runtime.engines.temporal.activities.internal import register_activity_monitoring
 from syntara.workflow_runtime.engines.temporal.services.activity_execution_sync import ActivityExecutionSyncMixin
 from syntara.workflow_runtime.engines.temporal.services.activity_execution_synchronizer import (
@@ -36,8 +36,11 @@ from syntara.workflow_runtime.engines.utils.timeout_messages import (
     build_timeout_error_message,
     format_timeout_friendly,
 )
+from syntara.workflows.audit.execution_completed import WorkflowCompletedEvent
 from syntara.workflows.models.activity_execution import ActivityExecution, ActivityStatus
-from syntara.workflows.models.execution import Execution, ExecutionStatus
+from syntara.workflows.models.execution import Execution, ExecutionMode, ExecutionStatus
+from syntara.workflows.models.workflow import Workflow
+from syntara.workflows.models.workflow_version import WorkflowVersion
 
 
 def create_test_metadata(
@@ -5517,6 +5520,13 @@ class TestReconcileStaleExecutions:
         execution.status = ExecutionStatus.RUNNING
         execution.created_at = datetime(2026, 1, 1, tzinfo=UTC)
         execution.activities = []
+        execution.workflow_id = uuid4()
+        execution.workflow_version_id = uuid4()
+        execution.mode = ExecutionMode.STANDARD
+        execution.last_processed_event_id = 0
+        execution.trigger_type = None
+        execution.interface = None
+        execution.retried_from_execution_id = None
         return execution
 
     @pytest.mark.asyncio
@@ -5557,7 +5567,7 @@ class TestReconcileStaleExecutions:
         mock_result_list.all.return_value = [execution]
         mock_result_single = Mock()
         mock_result_single.one_or_none.return_value = execution
-        mock_session.exec = AsyncMock(side_effect=[mock_result_list, mock_result_single])
+        mock_session.exec = AsyncMock(side_effect=[mock_result_list, mock_result_single, *self._make_context_results()])
 
         mock_event = Mock()
         mock_event.event_type = EventType.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED
@@ -5587,7 +5597,7 @@ class TestReconcileStaleExecutions:
         mock_result_list.all.return_value = [execution]
         mock_result_single = Mock()
         mock_result_single.one_or_none.return_value = execution
-        mock_session.exec = AsyncMock(side_effect=[mock_result_list, mock_result_single])
+        mock_session.exec = AsyncMock(side_effect=[mock_result_list, mock_result_single, *self._make_context_results()])
 
         mock_event = Mock()
         mock_event.event_type = EventType.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED
@@ -5613,7 +5623,7 @@ class TestReconcileStaleExecutions:
         mock_result_list.all.return_value = [execution]
         mock_result_single = Mock()
         mock_result_single.one_or_none.return_value = execution
-        mock_session.exec = AsyncMock(side_effect=[mock_result_list, mock_result_single])
+        mock_session.exec = AsyncMock(side_effect=[mock_result_list, mock_result_single, *self._make_context_results()])
 
         mock_event = Mock()
         mock_event.event_type = EventType.EVENT_TYPE_WORKFLOW_EXECUTION_FAILED
@@ -5660,7 +5670,7 @@ class TestReconcileStaleExecutions:
         mock_result_list.all.return_value = [exec_bad, exec_good]
         mock_result_single = Mock()
         mock_result_single.one_or_none.return_value = exec_good
-        mock_session.exec = AsyncMock(side_effect=[mock_result_list, mock_result_single])
+        mock_session.exec = AsyncMock(side_effect=[mock_result_list, mock_result_single, *self._make_context_results()])
 
         mock_handle_bad = AsyncMock()
         mock_handle_bad.describe = AsyncMock(side_effect=TemporalError("connection lost"))
@@ -5693,7 +5703,7 @@ class TestReconcileStaleExecutions:
         mock_result_list.all.return_value = [execution]
         mock_result_single = Mock()
         mock_result_single.one_or_none.return_value = execution
-        mock_session.exec = AsyncMock(side_effect=[mock_result_list, mock_result_single])
+        mock_session.exec = AsyncMock(side_effect=[mock_result_list, mock_result_single, *self._make_context_results()])
 
         mock_client.get_workflow_handle = Mock(
             return_value=self._make_temporal_handle("COMPLETED", events=[]),
@@ -5717,7 +5727,7 @@ class TestReconcileStaleExecutions:
         mock_result_list.all.return_value = [exec_bad, exec_good]
         mock_result_single = Mock()
         mock_result_single.one_or_none.return_value = exec_good
-        mock_session.exec = AsyncMock(side_effect=[mock_result_list, mock_result_single])
+        mock_session.exec = AsyncMock(side_effect=[mock_result_list, mock_result_single, *self._make_context_results()])
 
         mock_handle_bad = AsyncMock()
         mock_handle_bad.describe = AsyncMock(side_effect=RuntimeError("unexpected"))
@@ -5761,7 +5771,7 @@ class TestReconcileStaleExecutions:
         fresh_execution.status = ExecutionStatus.FAILED
         mock_result_single = Mock()
         mock_result_single.one_or_none.return_value = fresh_execution
-        mock_session.exec = AsyncMock(side_effect=[mock_result_list, mock_result_single])
+        mock_session.exec = AsyncMock(side_effect=[mock_result_list, mock_result_single, *self._make_context_results()])
 
         mock_event = Mock()
         mock_event.event_type = EventType.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED
@@ -5787,7 +5797,7 @@ class TestReconcileStaleExecutions:
         mock_result_list.all.return_value = [execution]
         mock_result_single = Mock()
         mock_result_single.one_or_none.return_value = None
-        mock_session.exec = AsyncMock(side_effect=[mock_result_list, mock_result_single])
+        mock_session.exec = AsyncMock(side_effect=[mock_result_list, mock_result_single, *self._make_context_results()])
 
         mock_event = Mock()
         mock_event.event_type = EventType.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED
@@ -5805,13 +5815,18 @@ class TestReconcileStaleExecutions:
 
     def _make_paused_approval_execution(self) -> Mock:
         """Create a mock execution PAUSED awaiting an approval decision."""
-        execution = Mock(spec=Execution)
-        execution.id = uuid4()
-        execution.temporal_workflow_id = f"workflow-{execution.id}"
+        execution = self._make_stale_execution()
         execution.status = ExecutionStatus.PAUSED
-        execution.created_at = datetime(2026, 1, 1, tzinfo=UTC)
-        execution.activities = []
         return execution
+
+    @staticmethod
+    def _make_context_results() -> list[Mock]:
+        """Mock results for the workflow name/version lookups during reconciliation."""
+        workflow_result = Mock()
+        workflow_result.one_or_none.return_value = None
+        version_result = Mock()
+        version_result.one_or_none.return_value = None
+        return [workflow_result, version_result]
 
     @staticmethod
     def _status_query_matches(stmt: Select[tuple[Execution]], status: ExecutionStatus) -> bool:
@@ -5849,8 +5864,12 @@ class TestReconcileStaleExecutions:
 
         async def _exec(stmt: Select[tuple[Execution]]) -> Mock:
             result = Mock()
-            result.all.return_value = [execution] if self._status_query_matches(stmt, execution.status) else []
-            result.one_or_none.return_value = execution
+            entity = stmt.column_descriptions[0]["entity"] if stmt.column_descriptions else None
+            if entity is Workflow or entity is WorkflowVersion:
+                result.one_or_none.return_value = None
+            else:
+                result.all.return_value = [execution] if self._status_query_matches(stmt, execution.status) else []
+                result.one_or_none.return_value = execution
             return result
 
         mock_session.exec = _exec
@@ -5859,6 +5878,130 @@ class TestReconcileStaleExecutions:
             await service.reconcile_stale_executions()
 
         assert execution.status == ExecutionStatus.COMPLETED
+
+    @pytest.mark.asyncio
+    async def test_reconciled_execution_finalizes_activities_and_emits_completed_event(self) -> None:
+        """Reconciliation must finalize stranded activities and emit the completion event.
+
+        When the worker monitoring a run restarts mid-flight, startup
+        reconciliation writes the terminal execution status directly. Without
+        also finalizing non-terminal activities and dispatching the
+        workflow-completed event, the run shows stranded activities forever
+        and never produces the audit event the realtime monitoring path emits.
+        """
+        service, mock_session, mock_client = self._make_service()
+        execution = self._make_stale_execution()
+
+        completed_activity = Mock(spec=ActivityExecution)
+        completed_activity.status = ActivityStatus.COMPLETED
+        completed_activity.activity_name = "done-node"
+        stranded_activity = Mock(spec=ActivityExecution)
+        stranded_activity.status = ActivityStatus.RUNNING
+        stranded_activity.activity_name = "stranded-node"
+        execution.activities = [completed_activity, stranded_activity]
+
+        mock_result_list = Mock()
+        mock_result_list.all.return_value = [execution]
+        mock_result_single = Mock()
+        mock_result_single.one_or_none.return_value = execution
+        mock_workflow = Mock()
+        mock_workflow.name = "reconciled-workflow"
+        mock_workflow.published_version_id = execution.workflow_version_id
+        mock_result_workflow = Mock()
+        mock_result_workflow.one_or_none.return_value = mock_workflow
+        mock_result_version = Mock()
+        mock_result_version.one_or_none.return_value = 7
+        mock_session.exec = AsyncMock(
+            side_effect=[mock_result_list, mock_result_single, mock_result_workflow, mock_result_version]
+        )
+
+        mock_event = Mock()
+        mock_event.event_type = EventType.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED
+        mock_event.event_time = datetime(2026, 1, 1, 0, 5, tzinfo=UTC)
+        mock_event.workflow_execution_completed_event_attributes = None
+        mock_client.get_workflow_handle = Mock(
+            return_value=self._make_temporal_handle("COMPLETED", events=[mock_event]),
+        )
+
+        with (
+            patch.object(service, "_publish_snapshot", new_callable=AsyncMock) as mock_snapshot,
+            patch(
+                "syntara.workflow_runtime.engines.temporal.services.activity_sync_service.AuditEventDispatcher"
+            ) as mock_dispatcher,
+        ):
+            await service.reconcile_stale_executions()
+            mock_snapshot.assert_awaited_once()
+
+        # Stranded activity is finalized; terminal activity is untouched
+        assert stranded_activity.status == ActivityStatus.SKIPPED
+        assert stranded_activity.completed_at is not None
+        assert completed_activity.status == ActivityStatus.COMPLETED
+
+        assert mock_dispatcher.dispatch.call_count == 1
+        emitted_event = mock_dispatcher.dispatch.call_args[0][0]
+        assert isinstance(emitted_event, WorkflowCompletedEvent)
+        assert emitted_event.execution_id == execution.id
+        assert emitted_event.workflow_id == execution.workflow_id
+        assert emitted_event.status == WorkflowTerminalStatus.COMPLETED
+        assert emitted_event.workflow_name == "reconciled-workflow"
+        assert emitted_event.workflow_version == 7
+        assert emitted_event.used_published is True
+        assert emitted_event.mode == ExecutionMode.STANDARD
+        assert emitted_event.node_count == 2
+        assert emitted_event.error_count == 0
+        assert emitted_event.duration_ms == 300_000
+
+    @pytest.mark.asyncio
+    async def test_reconciled_execution_marks_failed_nodes_from_close_event(self) -> None:
+        """Activities named in the close event's failed map end FAILED, not SKIPPED."""
+        service, mock_session, mock_client = self._make_service()
+        execution = self._make_stale_execution()
+
+        completed_activity = Mock(spec=ActivityExecution)
+        completed_activity.status = ActivityStatus.COMPLETED
+        completed_activity.activity_name = "ok-node"
+        failed_activity = Mock(spec=ActivityExecution)
+        failed_activity.status = ActivityStatus.PENDING
+        failed_activity.activity_name = "flaky-node"
+        execution.activities = [completed_activity, failed_activity]
+
+        mock_result_list = Mock()
+        mock_result_list.all.return_value = [execution]
+        mock_result_single = Mock()
+        mock_result_single.one_or_none.return_value = execution
+        mock_session.exec = AsyncMock(side_effect=[mock_result_list, mock_result_single, *self._make_context_results()])
+
+        result_payload = json.dumps({"status": "failed", "failed_activities": {"flaky-node": "upstream exploded"}})
+        mock_event = Mock()
+        mock_event.event_type = EventType.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED
+        mock_event.event_time = datetime(2026, 1, 1, 0, 5, tzinfo=UTC)
+        mock_event.workflow_execution_completed_event_attributes = Mock(
+            result=Mock(payloads=[Mock(data=result_payload)])
+        )
+        mock_client.get_workflow_handle = Mock(
+            return_value=self._make_temporal_handle("COMPLETED", events=[mock_event]),
+        )
+
+        with (
+            patch.object(service, "_publish_snapshot", new_callable=AsyncMock),
+            patch(
+                "syntara.workflow_runtime.engines.temporal.services.activity_sync_service.AuditEventDispatcher"
+            ) as mock_dispatcher,
+        ):
+            await service.reconcile_stale_executions()
+
+        assert execution.status == ExecutionStatus.FAILED
+        assert failed_activity.status == ActivityStatus.FAILED
+        assert failed_activity.error_details == "upstream exploded"
+        assert failed_activity.completed_at is not None
+        assert completed_activity.status == ActivityStatus.COMPLETED
+
+        assert mock_dispatcher.dispatch.call_count == 1
+        emitted_event = mock_dispatcher.dispatch.call_args[0][0]
+        assert isinstance(emitted_event, WorkflowCompletedEvent)
+        assert emitted_event.status == WorkflowTerminalStatus.FAILED
+        assert emitted_event.error_count == 1
+        assert emitted_event.error_type == "ActivityExecutionError"
 
 
 class TestQueryActivityIoOutputMerge:

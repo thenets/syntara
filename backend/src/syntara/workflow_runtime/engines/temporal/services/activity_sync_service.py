@@ -416,11 +416,68 @@ class ActivitySyncService(
             if error_details:
                 fresh_execution.error_details = error_details
             fresh_execution.updated_at = datetime.now(UTC)
+
+            # Mirror the realtime monitor's close path so a reconciled run
+            # exposes the same terminal activity states and audit trail: any
+            # activity still pending or running when the workflow closed is
+            # finalized (skipped, or failed when the close event names the
+            # node), and cancelled runs get cancel-specific activity patches.
+            updated_activities: list[tuple[ActivityExecution, dict[str, Any]]] = []
+            if status == ExecutionStatus.CANCELLED:
+                updated_activities = self._update_non_terminal_activities_on_cancel(fresh_execution, completed_at)
+            failed_node_map = self._extract_failed_activities_from_event(close_event) if close_event else {}
+            self._finalize_non_terminal_activities(fresh_execution, fresh_execution.id, failed_node_map)
+
+            metadata = await self._build_reconciliation_metadata(session, fresh_execution)
+
             await session.commit()
 
+        if updated_activities:
+            await self._publish_activity_patches(metadata, updated_activities)
+
         await self._publish_snapshot(execution.id, "final_snapshot")
+        self._emit_workflow_completion_events(
+            fresh_execution,
+            metadata,
+            status=status,
+            completed_at=completed_at,
+            error_details=error_details,
+            close_event=close_event,
+        )
         logger.info("Reconciled stale execution", execution_id=execution.id, new_status=status.value)
         return "reconciled"
+
+    async def _build_reconciliation_metadata(
+        self,
+        session: AsyncSession,
+        execution: Execution,
+    ) -> ExecutionMonitorMetadata:
+        """Load the execution context the completion audit event needs.
+
+        Startup reconciliation has no monitoring session, so the workflow
+        name, version and published-version flag are fetched here — the same
+        fields the realtime monitor captures when it initializes. The
+        activity index map lets cancel-time activity patches address rows in
+        the activities list.
+        """
+        workflow_result = await session.exec(select(Workflow).where(Workflow.id == execution.workflow_id))
+        workflow = workflow_result.one_or_none()
+        version_result = await session.exec(
+            select(WorkflowVersion.version).where(WorkflowVersion.id == execution.workflow_version_id)
+        )
+        workflow_version = version_result.one_or_none()
+        return ExecutionMonitorMetadata(
+            execution_id=execution.id,
+            last_processed_event_id=execution.last_processed_event_id,
+            activity_definitions_map={},
+            activity_index_map={activity.activity_name: idx for idx, activity in enumerate(execution.activities or [])},
+            pending_activity_updates={},
+            workflow_id=execution.workflow_id,
+            workflow_name=workflow.name if workflow else None,
+            mode=execution.mode,
+            workflow_version=workflow_version,
+            used_published=(workflow.published_version_id == execution.workflow_version_id if workflow else None),
+        )
 
     async def _initialize_monitoring(
         self,
