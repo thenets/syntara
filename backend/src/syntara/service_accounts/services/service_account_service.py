@@ -63,6 +63,8 @@ class ServiceAccountService(UserReferenceResolverMixin, BaseService):
             ServiceAccountNameConflictError: If name already exists in the project.
 
         """
+        await self._check_name_conflict(name, project_id)
+
         service_account = ServiceAccount(
             name=name,
             description=description,
@@ -190,6 +192,7 @@ class ServiceAccountService(UserReferenceResolverMixin, BaseService):
         assert_project_id_unchanged(service_account.project_id, project_id)
 
         if name is not None:
+            await self._check_name_conflict(name, service_account.project_id, exclude_id=service_account_id)
             service_account.name = name
         if description is not None:
             service_account.description = description
@@ -208,6 +211,28 @@ class ServiceAccountService(UserReferenceResolverMixin, BaseService):
 
         await self.session.refresh(service_account)
         return service_account
+
+    async def _check_name_conflict(
+        self,
+        name: str,
+        project_id: UUID,
+        *,
+        exclude_id: UUID | None = None,
+    ) -> None:
+        """Raise ServiceAccountNameConflictError if the name is taken in the project.
+
+        On updates ``exclude_id`` skips the account being renamed, so keeping
+        its current name is not reported as a conflict.
+        """
+        query = select(ServiceAccount.id).where(
+            ServiceAccount.name == name,
+            ServiceAccount.project_id == project_id,
+        )
+        if exclude_id is not None:
+            query = query.where(ServiceAccount.id != exclude_id)
+        result = await self.session.exec(query)
+        if result.first() is not None:
+            raise ServiceAccountNameConflictError(name)
 
     async def delete_service_account(self, service_account_id: UUID) -> None:
         """Hard-delete a service account and clean up linked resources.
