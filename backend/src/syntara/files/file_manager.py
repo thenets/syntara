@@ -456,6 +456,17 @@ class FileManager:
         await session.delete(file_metadata)
         await session.commit()
 
+        # The converted-content storage key is derived from the file id, so it
+        # can be removed even when the record never referenced it: a
+        # conversion completing while this delete runs would otherwise leave
+        # an orphaned object behind. Deleting a key that does not exist is a
+        # no-op on S3-compatible storage.
+        cleanup_paths = list(
+            dict.fromkeys(
+                path for path in (file_path, converted_content_path, f"orchestrator-{file_id}-content.md") if path
+            )
+        )
+
         try:
             retriever = self.get_retriever()
         except FileStorageUnavailableError:
@@ -466,23 +477,14 @@ class FileManager:
                 exc_info=True,
             )
         else:
-            try:
-                await retriever.delete_file(file_path)
-            except (OSError, FileError):
-                logger.warning(
-                    "Failed to delete file from storage during file delete",
-                    file_id=str(file_id),
-                    path=file_path,
-                    exc_info=True,
-                )
-            if converted_content_path:
+            for path in cleanup_paths:
                 try:
-                    await retriever.delete_file(converted_content_path)
+                    await retriever.delete_file(path)
                 except (OSError, FileError):
                     logger.warning(
-                        "Failed to delete converted content during file delete",
+                        "Failed to delete file from storage during file delete",
                         file_id=str(file_id),
-                        path=converted_content_path,
+                        path=path,
                         exc_info=True,
                     )
 

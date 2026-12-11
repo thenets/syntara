@@ -218,9 +218,10 @@ class ProjectService(BaseService):
             raise DefaultProjectProtectionError(msg)
         await self._check_no_active_executions(project_id)
         await self._check_credentials_not_referenced_by_integrations(project.id, project.name)
-        await self._cascade_cleanup_project_resources(project_id)
+        file_ids = await self._cascade_cleanup_project_resources(project_id)
         await self.session.delete(project)
         await self.session.commit()
+        await self._cleanup_converted_content_keys(project_id, file_ids)
 
     async def _check_no_active_executions(self, project_id: UUID) -> None:
         """Raise 409 if the project has any non-terminal executions.
@@ -289,11 +290,15 @@ class ProjectService(BaseService):
 
         raise ProjectCredentialInUseError(project_name, credential_names, integration_names, total_count)
 
-    async def _cascade_cleanup_project_resources(self, project_id: UUID) -> None:  # noqa: PLR0915
+    async def _cascade_cleanup_project_resources(self, project_id: UUID) -> list[UUID]:  # noqa: PLR0915
         """Delete all project-scoped resources before hard-deleting the project.
 
         Uses bulk SQL for efficiency. Ordering respects FK constraints.
         External side-effects (Temporal schedules, file storage) are best-effort.
+
+        Returns the ids of the project's file records, collected before they
+        are deleted, so the caller can sweep their id-derived storage keys
+        once the delete transaction has committed.
         """
         from sqlalchemy import func as sa_func  # noqa: PLC0415
         from sqlmodel import col  # noqa: PLC0415
@@ -340,7 +345,7 @@ class ProjectService(BaseService):
         # _cleanup_file_storage reads FileMetadata rows to get storage paths,
         # so it must precede the file_metadata DELETE below.
         await self._cleanup_temporal_schedules(project_id)
-        await self._cleanup_file_storage(project_id)
+        file_ids = await self._cleanup_file_storage(project_id)
 
         # --- Delete child resources (order respects FK constraints) ---
 
@@ -428,6 +433,7 @@ class ProjectService(BaseService):
         )
 
         logger.info("Cascade-deleted project resources", project_id=str(project_id))
+        return file_ids
 
     async def _cleanup_temporal_schedules(self, project_id: UUID) -> None:
         """Best-effort cleanup of Temporal scheduled triggers for all project workflows."""
@@ -457,8 +463,13 @@ class ProjectService(BaseService):
                 exc_info=True,
             )
 
-    async def _cleanup_file_storage(self, project_id: UUID) -> None:
-        """Best-effort cleanup of files from object storage."""
+    async def _cleanup_file_storage(self, project_id: UUID) -> list[UUID]:
+        """Best-effort cleanup of files from object storage.
+
+        Returns the ids of the file records whose storage was swept, so the
+        caller can also remove their id-derived converted-content keys once
+        the delete transaction has committed.
+        """
         try:
             from syntara.files.exceptions import FileError, FileStorageUnavailableError  # noqa: PLC0415
             from syntara.files.file_manager import FileManager  # noqa: PLC0415
@@ -470,20 +481,60 @@ class ProjectService(BaseService):
                 fm = FileManager()
                 retriever = fm.get_retriever()
                 for f in files:
-                    try:
-                        await retriever.delete_file(f.file_path)
-                        if f.converted_content_path:
-                            await retriever.delete_file(f.converted_content_path)
-                    except (OSError, FileError):
-                        logger.warning(
-                            "Failed to delete file from storage",
-                            file_id=str(f.id),
-                            path=f.file_path,
-                            exc_info=True,
-                        )
+                    cleanup_paths = list(
+                        dict.fromkeys(path for path in (f.file_path, f.converted_content_path) if path)
+                    )
+                    for path in cleanup_paths:
+                        try:
+                            await retriever.delete_file(path)
+                        except (OSError, FileError):
+                            logger.warning(
+                                "Failed to delete file from storage",
+                                file_id=str(f.id),
+                                path=path,
+                                exc_info=True,
+                            )
+                return [f.id for f in files]
         except (OSError, ImportError, FileError, FileStorageUnavailableError):
             logger.warning(
                 "Failed to clean file storage for project",
+                project_id=str(project_id),
+                exc_info=True,
+            )
+        return []
+
+    async def _cleanup_converted_content_keys(self, project_id: UUID, file_ids: list[UUID]) -> None:
+        """Best-effort removal of converted-content objects after a project delete commits.
+
+        The converted-content storage key is derived from the file id, so it
+        can be removed without the record ever referencing it. This must run
+        after the delete transaction commits: a conversion finishing while
+        the project delete is in flight can write its object at any point,
+        and the conversion job's own record check still sees the file row
+        until the commit makes the delete visible, so a sweep before the
+        commit would miss objects written after it. Deleting a key that does
+        not exist is a no-op on S3-compatible storage.
+        """
+        if not file_ids:
+            return
+        try:
+            from syntara.files.exceptions import FileError, FileStorageUnavailableError  # noqa: PLC0415
+            from syntara.files.file_manager import FileManager  # noqa: PLC0415
+
+            retriever = FileManager().get_retriever()
+            for file_id in file_ids:
+                try:
+                    await retriever.delete_file(f"orchestrator-{file_id}-content.md")
+                except (OSError, FileError):
+                    logger.warning(
+                        "Failed to delete converted content of removed file",
+                        project_id=str(project_id),
+                        file_id=str(file_id),
+                        exc_info=True,
+                    )
+        except (OSError, ImportError, FileError, FileStorageUnavailableError):
+            logger.warning(
+                "Failed to clean converted content for project",
                 project_id=str(project_id),
                 exc_info=True,
             )

@@ -7,7 +7,7 @@ operations with file manager integration and status management.
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import structlog
 
@@ -20,10 +20,12 @@ from syntara.files.document_conversion.registry import (
     get_converter_registry,
 )
 from syntara.files.document_conversion.services.types import ConversionState
+from syntara.files.exceptions import FileError
 from syntara.files.file_manager import FileManager, get_file_manager
 from syntara.files.models import FileMetadata, FileStatus
 
 if TYPE_CHECKING:
+    from syntara.files.document_conversion.converters import DocumentConverter
     from syntara.files.document_conversion.models import ConversionResult
 
 logger = structlog.stdlib.get_logger(__name__)
@@ -93,6 +95,67 @@ class DocumentConversionService:
             conversion_result.converted_content.encode("utf-8"), storage_key
         )
         return output_filename, output_path
+
+    async def _handle_successful_conversion(
+        self,
+        file_metadata: "FileMetadata",
+        conversion_result: "ConversionResult",
+        converter: "DocumentConverter",
+        status_updater: Callable[[FileMetadata], Awaitable[None]],
+        *,
+        operation_id: str,
+        record_checker: Callable[[UUID], Awaitable[bool]] | None = None,
+    ) -> ConversionState:
+        """Store converted content and commit the successful conversion.
+
+        When the record checker reports the file record no longer exists, the
+        object just written is removed again so it is not orphaned.
+        """
+        output_filename, output_path = await self._store_converted_file(file_metadata, conversion_result)
+
+        # The file record may have been deleted while the conversion was
+        # running. Nothing references the stored object anymore, so remove
+        # it instead of leaving an orphan behind.
+        if record_checker is not None and not await record_checker(file_metadata.id):
+            logger.info(
+                "File record removed during conversion; discarding converted content",
+                operation_id=operation_id,
+                file_id=file_metadata.id,
+                path=output_path,
+            )
+            try:
+                await self.file_manager.get_retriever().delete_file(output_path)
+            except (OSError, FileError):
+                logger.warning(
+                    "Failed to delete converted content of removed file",
+                    operation_id=operation_id,
+                    file_id=file_metadata.id,
+                    path=output_path,
+                    exc_info=True,
+                )
+            return ConversionState.SKIPPED
+
+        await DocumentConversionService._successful_conversion(
+            file_metadata,
+            conversion_result,
+            status_updater,
+            operation_id=operation_id,
+            output_filename=output_filename,
+            output_path=output_path,
+            converter_name=converter.get_converter_name(),
+        )
+        # Dispatch audit event for successful conversion
+        AuditEventDispatcher.dispatch(
+            FileConvertedEvent(
+                file_id=file_metadata.id,
+                filename=file_metadata.filename,
+                mime_type=file_metadata.mime_type,
+                size_bytes=file_metadata.size_bytes,
+                conversion_state=ConversionStateAudit.SUCCESS,
+                conversion_time_ms=conversion_result.conversion_time_ms,
+            )
+        )
+        return ConversionState.SUCCESS
 
     @staticmethod
     async def _successful_conversion(
@@ -179,13 +242,21 @@ class DocumentConversionService:
         await status_updater(file_metadata)
 
     async def convert_file(
-        self, file_metadata: "FileMetadata", status_updater: Callable[[FileMetadata], Awaitable[None]]
+        self,
+        file_metadata: "FileMetadata",
+        status_updater: Callable[[FileMetadata], Awaitable[None]],
+        *,
+        record_checker: Callable[[UUID], Awaitable[bool]] | None = None,
     ) -> ConversionState:
         """Convert a single FileMetadata object and return updated metadata.
 
         Args:
             file_metadata: FileMetadata object with status='pending_conversion'
             status_updater: Callback to update Invocation FileMetadata
+            record_checker: Optional async callback returning whether the
+                FileMetadata record still exists; used after writing the
+                converted content so an object whose record was deleted in the
+                meantime is removed instead of orphaned
 
         Returns:
             ConversionState enum with conversion state
@@ -287,28 +358,14 @@ class DocumentConversionService:
 
             # Manage conversion result
             if conversion_result.success:
-                output_filename, output_path = await self._store_converted_file(file_metadata, conversion_result)
-                await DocumentConversionService._successful_conversion(
+                return await self._handle_successful_conversion(
                     file_metadata,
                     conversion_result,
+                    converter,
                     status_updater,
                     operation_id=operation_id,
-                    output_filename=output_filename,
-                    output_path=output_path,
-                    converter_name=converter.get_converter_name(),
+                    record_checker=record_checker,
                 )
-                # Dispatch audit event for successful conversion
-                AuditEventDispatcher.dispatch(
-                    FileConvertedEvent(
-                        file_id=file_metadata.id,
-                        filename=file_metadata.filename,
-                        mime_type=file_metadata.mime_type,
-                        size_bytes=file_metadata.size_bytes,
-                        conversion_state=ConversionStateAudit.SUCCESS,
-                        conversion_time_ms=conversion_result.conversion_time_ms,
-                    )
-                )
-                return ConversionState.SUCCESS
 
             await DocumentConversionService._fail_conversion(
                 file_metadata,

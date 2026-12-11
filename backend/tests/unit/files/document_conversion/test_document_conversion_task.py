@@ -162,6 +162,31 @@ class TestDocumentConversionTaskConvert:
         mock_file_manager.update_file_status.assert_called()
 
     @pytest.mark.asyncio
+    async def test_convert_checks_file_record_before_committing_converted_content(
+        self, sample_file_id: UUID, sample_file_metadata: FileMetadata, mock_session_factory
+    ) -> None:
+        """The task passes the service a record checker to prevent orphans."""
+        mock_file_manager = MagicMock()
+        mock_file_manager.get_file_metadata = AsyncMock(return_value=sample_file_metadata)
+        mock_file_manager.update_file_status = AsyncMock()
+
+        mock_service = MagicMock()
+        mock_service.convert_file = AsyncMock(return_value=ConversionState.SUCCESS)
+
+        task = DocumentConversionTask(
+            file_manager_factory=lambda: mock_file_manager,
+            session_factory=mock_session_factory,
+        )
+        task.service = mock_service
+
+        result = await task.convert(sample_file_id)
+
+        assert result == ConversionState.SUCCESS
+        kwargs = mock_service.convert_file.call_args.kwargs
+        assert "record_checker" in kwargs
+        assert await kwargs["record_checker"](sample_file_id) is True
+
+    @pytest.mark.asyncio
     async def test_convert_with_uuid(self, sample_file_metadata: FileMetadata, mock_session_factory) -> None:
         """Test convert works with UUID file_id."""
         file_uuid = sample_file_metadata.id

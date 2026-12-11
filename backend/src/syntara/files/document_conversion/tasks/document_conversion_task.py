@@ -19,13 +19,12 @@ import structlog
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from syntara.core.database.session import get_db
-from syntara.files.file_manager import FileManager, get_file_manager
-from syntara.files.models import FileMetadata
 from syntara.files.document_conversion.services.document_conversion_service import (
     DocumentConversionService,
 )
 from syntara.files.document_conversion.services.types import ConversionState
-from syntara.files.models import FileStatus
+from syntara.files.file_manager import FileManager, get_file_manager
+from syntara.files.models import FileMetadata, FileStatus
 
 logger = structlog.stdlib.get_logger(__name__)
 
@@ -118,7 +117,15 @@ class DocumentConversionTask:
                             conversion_error=updated_metadata.conversion_error,
                         )
 
-                # Perform conversion using the service
+                # Perform conversion using the service. The record checker lets
+                # the service verify the file still exists before committing
+                # the converted content, so a delete issued while the
+                # conversion runs cannot orphan the stored object.
+                async def record_exists(record_id: UUID) -> bool:
+                    async with self.get_async_session_context() as session:
+                        record = await self.file_manager.get_file_metadata(record_id, session)
+                        return record is not None
+
                 logger.info(
                     "Converting file",
                     file_id=file_id,
@@ -126,7 +133,11 @@ class DocumentConversionTask:
                     mime_type=file_metadata.mime_type,
                 )
 
-                result = await self.service.convert_file(file_metadata, status_updater=status_updater)
+                result = await self.service.convert_file(
+                    file_metadata,
+                    status_updater=status_updater,
+                    record_checker=record_exists,
+                )
 
                 logger.info(
                     "Document conversion completed",
