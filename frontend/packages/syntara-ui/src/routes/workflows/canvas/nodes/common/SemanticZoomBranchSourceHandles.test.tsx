@@ -4,12 +4,20 @@ import { axe } from 'vitest-axe'
 
 import { SemanticZoomBranchSourceHandles } from './SemanticZoomBranchSourceHandles'
 
+// React Flow renders Handle as a plain div with no role; the mock mirrors that
+// markup so aria-label placed on the real element surfaces in accessibility rules.
 vi.mock('@xyflow/react', () => ({
-  Handle: (props: { id: string; type: string; 'aria-label'?: string }) => (
-    <button type="button" data-testid={`handle-${props.id}`} aria-label={props['aria-label']}>
-      {props.type}
-    </button>
-  ),
+  Handle: ({
+    type,
+    id,
+    style,
+    'aria-label': ariaLabel,
+  }: {
+    type: string
+    id: string
+    style?: React.CSSProperties
+    'aria-label'?: string
+  }) => <div data-testid={`handle-${id}`} data-type={type} style={style} aria-label={ariaLabel} />,
   Position: {
     Top: 'top',
     Bottom: 'bottom',
@@ -21,10 +29,10 @@ vi.mock('@xyflow/react', () => ({
 describe('SemanticZoomBranchSourceHandles', () => {
   it('renders no output when handles is empty', () => {
     render(<SemanticZoomBranchSourceHandles handles={[]} />)
-    expect(screen.queryByRole('button')).not.toBeInTheDocument()
+    expect(screen.queryByRole('group')).not.toBeInTheDocument()
   })
 
-  it('renders source handles with aria-labels and no visible branch text', () => {
+  it('names each branch handle through a named wrapper without the role-less handle div', () => {
     render(
       <SemanticZoomBranchSourceHandles
         handles={[
@@ -34,8 +42,10 @@ describe('SemanticZoomBranchSourceHandles', () => {
       />
     )
 
-    expect(screen.getByRole('button', { name: 'True branch output' })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'False branch output' })).toBeInTheDocument()
+    expect(screen.getByRole('group', { name: 'True branch output' })).toBeInTheDocument()
+    expect(screen.getByRole('group', { name: 'False branch output' })).toBeInTheDocument()
+    expect(screen.getByTestId('handle-true')).not.toHaveAttribute('aria-label')
+    expect(screen.getByTestId('handle-false')).not.toHaveAttribute('aria-label')
     expect(screen.queryByText('True')).not.toBeInTheDocument()
     expect(screen.queryByText('False')).not.toBeInTheDocument()
   })

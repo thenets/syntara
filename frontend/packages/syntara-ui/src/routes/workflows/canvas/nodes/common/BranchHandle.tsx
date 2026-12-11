@@ -43,6 +43,10 @@ export function BranchHandle(
 
   const inlineStyles = approvalStyles ? { ...approvalStyles } : undefined
 
+  // The connection point renders as a div with no role, so its accessible
+  // name lives on this wrapper with a role that permits naming.
+  const handleLabel = getHandleAriaLabel(props.ariaLabel, isTaken)
+
   return (
     <div
       data-testid={`branch-handle-${props.id}`}
@@ -60,21 +64,22 @@ export function BranchHandle(
           />
         )}
       </div>
-      <Handle
-        type="source"
-        id={props.id}
-        position={Position.Right}
-        isConnectable={props.isConnectable}
-        aria-label={getHandleAriaLabel(props.ariaLabel, isTaken)}
-        style={{
-          ...sourceHandleStyle,
-          pointerEvents: 'auto',
-          ...(isTaken && {
-            backgroundColor: approvalStyles?.borderColor ?? 'var(--pf-t--global--color--status--success--default)',
-            borderColor: approvalStyles?.borderColor ?? 'var(--pf-t--global--color--status--success--default)',
-          }),
-        }}
-      />
+      <div role={handleLabel !== undefined ? 'group' : undefined} aria-label={handleLabel}>
+        <Handle
+          type="source"
+          id={props.id}
+          position={Position.Right}
+          isConnectable={props.isConnectable}
+          style={{
+            ...sourceHandleStyle,
+            pointerEvents: 'auto',
+            ...(isTaken && {
+              backgroundColor: approvalStyles?.borderColor ?? 'var(--pf-t--global--color--status--success--default)',
+              borderColor: approvalStyles?.borderColor ?? 'var(--pf-t--global--color--status--success--default)',
+            }),
+          }}
+        />
+      </div>
     </div>
   )
 }

@@ -4,6 +4,7 @@ import userEvent from '@testing-library/user-event'
 import { Position } from '@xyflow/react'
 import type React from 'react'
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
+import { axe } from 'vitest-axe'
 
 import { ButtonEdge } from './ButtonEdge'
 import { BUTTON_EDGE_DEFAULT_STROKE, getButtonEdgeStrokeColor } from './buttonEdgeStrokeColor'
@@ -210,6 +211,52 @@ describe('ButtonEdge', () => {
     render(<ButtonEdge {...defaultProps} sourcePosition={'unknown' as Position} />)
     const baseEdge = screen.getByTestId('base-edge')
     expect(baseEdge).toBeInTheDocument()
+  })
+
+  describe('keyboard interaction', () => {
+    it('is a keyboard tab stop and opens the add step panel on Enter', async () => {
+      const user = userEvent.setup()
+      render(<ButtonEdge {...defaultProps} />)
+
+      await user.tab()
+      expect(screen.getByRole('button', { name: 'Add connected step' })).toHaveFocus()
+
+      await user.keyboard('{Enter}')
+      expect(defaultProps.data.onButtonClick).toHaveBeenCalledTimes(1)
+    })
+
+    it('opens the add step panel on Space', async () => {
+      const user = userEvent.setup()
+      render(<ButtonEdge {...defaultProps} />)
+
+      await user.tab()
+      await user.keyboard(' ')
+
+      expect(defaultProps.data.onButtonClick).toHaveBeenCalled()
+    })
+
+    it('keeps the per-handle test id used to add a step from a specific branch', () => {
+      render(<ButtonEdge {...defaultProps} sourceHandleId={EdgeHandleEnum.APPROVED} />)
+
+      expect(screen.getByTestId('add-node-button-approved')).toBeInTheDocument()
+    })
+
+    it('highlights the add step control when focused', async () => {
+      const user = userEvent.setup()
+      render(<ButtonEdge {...defaultProps} />)
+
+      const addButton = screen.getByRole('button', { name: 'Add connected step' })
+      expect(addButton.style.outline).toContain('none')
+
+      await user.tab()
+      expect(addButton.style.outline).toContain('var(--pf-t--global--color--brand--default)')
+    })
+
+    it('has no accessibility violations', async () => {
+      const { container } = render(<ButtonEdge {...defaultProps} />)
+
+      expect(await axe(container)).toHaveNoViolations()
+    })
   })
 
   describe('handleMouseDown (drag functionality)', () => {

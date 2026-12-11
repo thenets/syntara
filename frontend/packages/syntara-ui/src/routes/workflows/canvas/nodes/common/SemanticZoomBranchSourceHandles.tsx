@@ -20,17 +20,19 @@ export function SemanticZoomBranchSourceHandles(props: { handles: readonly Seman
       {handles.map((h, i) => {
         const topPercent = (100 * (i + 1)) / (n + 1)
         return (
-          <Handle
-            key={h.id}
-            type="source"
-            id={h.id}
-            position={Position.Right}
-            aria-label={h.ariaLabel}
-            style={{
-              ...sourceHandleStyle,
-              top: `${topPercent}%`,
-            }}
-          />
+          // The connection point renders as a div with no role, so its
+          // accessible name lives on this wrapper with a role that permits naming.
+          <div key={h.id} role="group" aria-label={h.ariaLabel}>
+            <Handle
+              type="source"
+              id={h.id}
+              position={Position.Right}
+              style={{
+                ...sourceHandleStyle,
+                top: `${topPercent}%`,
+              }}
+            />
+          </div>
         )
       })}
     </>

@@ -107,13 +107,6 @@ export function ButtonEdge(props: ButtonEdgeProps) {
     }
   }
 
-  const handleKeyDown = (event: React.KeyboardEvent) => {
-    if (event.key === 'Enter' || event.key === ' ') {
-      event.preventDefault()
-      handleClick(event)
-    }
-  }
-
   // When dragging, use inline styles to override CSS that hides button edges during connection
   const draggingStyle = isDragging ? { opacity: 1 } : undefined
 
@@ -141,8 +134,8 @@ export function ButtonEdge(props: ButtonEdgeProps) {
         pointerEvents="none"
         style={draggingStyle}
       />
-      {/* Plus button — rounded square with "+" icon (non-interactive visual) */}
       <EdgeLabelRenderer>
+        {/* Plus marker — rounded square with "+" icon (non-interactive visual) */}
         <div
           className="button-edge-plus"
           style={{
@@ -167,28 +160,33 @@ export function ButtonEdge(props: ButtonEdgeProps) {
             <RhUiAddSquareIcon />
           </Icon>
         </div>
+        {/* Hit area (draggable for all canvas step types) — a real button so
+            keyboard users can reach it with Tab; native Enter/Space activation
+            calls the same handler as a pointer click. */}
+        <button
+          type="button"
+          aria-label="Add connected step"
+          data-testid={sourceHandleId ? `add-node-button-${sourceHandleId}` : undefined}
+          onClick={handleClick}
+          onMouseDown={handleMouseDown}
+          onFocus={() => setIsFocused(true)}
+          onBlur={() => setIsFocused(false)}
+          style={{
+            position: 'absolute',
+            transform: `translate(-50%, -50%) translate(${buttonX}px,${buttonY}px)`,
+            pointerEvents: 'all',
+            width: PLUS_BUTTON_SIZE,
+            height: PLUS_BUTTON_SIZE,
+            padding: 0,
+            border: 'none',
+            background: 'transparent',
+            cursor: 'pointer',
+            outline: isFocused ? '2px solid var(--pf-t--global--color--brand--default)' : 'none',
+            zIndex: 100,
+            ...draggingStyle,
+          }}
+        />
       </EdgeLabelRenderer>
-      {/* Large clickable area (draggable for all canvas step types) */}
-      <rect
-        x={buttonX - PLUS_BUTTON_HALF}
-        y={buttonY - PLUS_BUTTON_HALF}
-        width={PLUS_BUTTON_SIZE}
-        height={PLUS_BUTTON_SIZE}
-        fill="transparent"
-        rx={4}
-        onClick={handleClick}
-        onMouseDown={handleMouseDown}
-        onKeyDown={handleKeyDown}
-        onFocus={() => setIsFocused(true)}
-        onBlur={() => setIsFocused(false)}
-        role="button"
-        aria-label="Add connected step"
-        data-testid={sourceHandleId ? `add-node-button-${sourceHandleId}` : undefined}
-        tabIndex={-1}
-        stroke={isFocused ? 'var(--pf-t--global--color--brand--default)' : 'none'}
-        strokeWidth={isFocused ? 2 : 0}
-        style={{ cursor: 'pointer', pointerEvents: 'all', zIndex: 100 }}
-      />
     </>
   )
 }
