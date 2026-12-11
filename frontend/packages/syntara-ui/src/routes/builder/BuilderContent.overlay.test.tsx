@@ -9,9 +9,17 @@ import { describe, expect, it, vi, beforeEach } from 'vitest'
 import { approvalsClient, executionsClient, workflowClient } from '../../client'
 import { AlertProvider } from '../../providers/alerts/AlertProvider'
 import { FeatureFlagsProvider } from '../../providers/feature-flags-provider'
+import { useWorkflowStore } from '../../stores/useWorkflowStore'
 
 vi.mock('./components/StepEditorOverlay', () => ({
-  StepEditorOverlay: ({ isOpen }: { isOpen: boolean }) => (isOpen ? <div data-testid="step-editor-overlay" /> : null),
+  StepEditorOverlay: ({ isOpen, onClose }: { isOpen: boolean; onClose: () => void }) =>
+    isOpen ? (
+      <div data-testid="step-editor-overlay">
+        <button type="button" onClick={onClose}>
+          Close editor
+        </button>
+      </div>
+    ) : null,
 }))
 
 let shouldAutoSelectStep = false
@@ -95,6 +103,14 @@ describe('BuilderContent overlay', () => {
     vi.clearAllMocks()
     queryClient.clear()
     shouldAutoSelectStep = false
+
+    // Reset workflow store to initial state to prevent test pollution
+    useWorkflowStore.setState({
+      currentWorkflow: null,
+      workflowVersion: 0,
+      edges: [],
+      isDirty: false,
+    })
 
     vi.mocked(approvalsClient.useQuery).mockReturnValue({ data: undefined, refetch: vi.fn() })
     vi.mocked(approvalsClient.useMutation).mockReturnValue({ mutate: vi.fn(), isPending: false })
@@ -182,5 +198,34 @@ describe('BuilderContent overlay', () => {
     await waitFor(() => {
       expect(screen.getByTestId('step-editor-overlay')).toBeInTheDocument()
     })
+  })
+
+  it('makes the canvas inert while the step editor overlay is open and restores it on close', async () => {
+    const user = userEvent.setup()
+    shouldAutoSelectStep = true
+
+    renderBuilder({ workflow: undefined, isNew: true, workflowId: null })
+
+    const canvas = screen.getByTestId('builder-canvas')
+    expect(canvas).not.toHaveAttribute('inert')
+
+    await user.click(screen.getByRole('button', { name: /add step/i }))
+
+    await waitFor(() => {
+      expect(screen.getByTestId('step-editor-overlay')).toBeInTheDocument()
+    })
+    // While the overlay covers it, the canvas subtree must not receive Tab focus.
+    expect(canvas).toHaveAttribute('inert')
+
+    // Stop auto-selecting: with no steps yet, the add-step panel remounts when
+    // the editor closes and would immediately reopen it.
+    shouldAutoSelectStep = false
+    await user.click(screen.getByRole('button', { name: 'Close editor' }))
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('step-editor-overlay')).not.toBeInTheDocument()
+    })
+    // Closing the overlay returns the canvas to the tab order.
+    expect(canvas).not.toHaveAttribute('inert')
   })
 })

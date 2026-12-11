@@ -730,8 +730,13 @@ export function BuilderContent(props: BuilderContentProps) {
                   gap={{ default: 'gapSm' }}
                   className={styles.canvasFlex}
                 >
+                  {/* The open step editor covers the canvas: besides pointer events,
+                      mark the subtree inert so its controls leave the tab order
+                      and the accessibility tree until the editor closes. */}
                   <FlexItem
                     className={styles.canvasFlexItem}
+                    data-testid="builder-canvas"
+                    inert={isStepEditorOpen && !versionPanel.isViewingVersion ? true : undefined}
                     style={{ pointerEvents: isStepEditorOpen && !versionPanel.isViewingVersion ? 'none' : 'auto' }}
                   >
                     <SynPanelStack>
