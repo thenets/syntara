@@ -70,6 +70,22 @@ class _BoundedDedup:
             while len(self._data) > self._max_size:
                 self._data.popitem(last=False)
 
+    def claim(self, item: UUID) -> bool:
+        """Atomically add ``item`` unless already present.
+
+        Returns *True* only for the first caller to claim ``item``; later
+        callers get *False*.  The membership test and the insert happen under
+        the same lock so concurrent callers cannot both win — unlike a
+        ``__contains__`` check followed by a separate ``add``.
+        """
+        with self._lock:
+            if item in self._data:
+                return False
+            self._data[item] = None
+            while len(self._data) > self._max_size:
+                self._data.popitem(last=False)
+            return True
+
     def clear(self) -> None:
         with self._lock:
             self._data.clear()
@@ -111,10 +127,16 @@ async def emit_completion_metrics(
 
     Returns *True* if metrics were emitted, *False* if skipped (already
     emitted or not terminal).
+
+    The dedup claim is made atomically *before* any awaited work, so
+    concurrent calls for the same execution cannot all pass the check while
+    the activity query is in flight and emit duplicate metrics.  If emission
+    raises after the claim, the execution stays claimed: re-emitting on a
+    retry would double-count whatever was already recorded.
     """
-    if execution.id in emitted_completions:
-        return False
     if execution.status not in TERMINAL_EXECUTION_STATUSES or not execution.completed_at:
+        return False
+    if not emitted_completions.claim(execution.id):
         return False
 
     workflow_type = execution.workflow.name if execution.workflow else "unknown"
@@ -122,7 +144,6 @@ async def emit_completion_metrics(
     _emit_workflow(execution, workflow_type, recorder)
     await _emit_activities(session, execution, workflow_type, recorder)
 
-    emitted_completions.add(execution.id)
     return True
 
 
