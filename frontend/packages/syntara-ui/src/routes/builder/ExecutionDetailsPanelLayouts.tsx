@@ -286,7 +286,8 @@ export function SinglePanelLayout({
         <StackItem isFilled className={styles.overviewBody}>
           {execution.status === 'failed' && resolvedError && (
             <div className={styles.overviewError}>
-              <Alert variant="danger" isInline isPlain title="Execution failed">
+              {/* Follows the h2 "Run details" panel title, so keep it at h3 to avoid a heading-level skip. */}
+              <Alert variant="danger" isInline isPlain title="Execution failed" component="h3">
                 {resolvedError}
               </Alert>
             </div>

@@ -100,7 +100,9 @@ function WizardNavFooter({
   const isSaveDisabled = isSecond && isCredentialRequired && !credentialId
 
   return (
-    <WizardFooterWrapper>
+    // The app renders routes inside the page main landmark, so keep the step
+    // action bar presentational instead of a nested contentinfo landmark.
+    <WizardFooterWrapper role="presentation">
       <ActionList>
         <ActionListGroup>
           {!isFirst && (
