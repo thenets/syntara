@@ -408,6 +408,9 @@ class ScheduledTriggerService:
         ``WorkflowService._schedule_trigger_deletion`` for best-effort
         cleanup; the schedule reconciliation worker handles any orphans.
 
+        Existing schedules keep their current state — a schedule paused by
+        an operator stays paused — while missing ones are created running.
+
         Args:
             workflow_id: The workflow UUID (as string).
             workflow_definition: The full workflow definition dict.
@@ -454,7 +457,12 @@ class ScheduledTriggerService:
             # Configs are already validated by validate_trigger_configs() above.
             for node_id, config in scheduled_nodes.items():
                 schedule_id = build_schedule_id(workflow_id, node_id)
-                await self._create_or_update_schedule(client, schedule_id, workflow_id, node_id, config, task_queue)
+                # An existing schedule keeps its state (for example an
+                # operator pause) instead of being reset to running.
+                existing_state = await self._get_existing_schedule_state(client, schedule_id)
+                await self._create_or_update_schedule(
+                    client, schedule_id, workflow_id, node_id, config, task_queue, state=existing_state
+                )
                 processed += 1
 
             # Delete schedules for trigger nodes removed from the definition
@@ -599,6 +607,26 @@ class ScheduledTriggerService:
             client, schedule_id, workflow_id, trigger_node_id, config, task_queue, state=state
         )
         return schedule_id
+
+    @staticmethod
+    async def _get_existing_schedule_state(client: Client, schedule_id: str) -> ScheduleState | None:
+        """Return the current state of a schedule, or None when it does not exist.
+
+        Republish updates existing schedules in place; passing their current
+        state to the create-or-update helper preserves operator-driven
+        changes such as a pause instead of resetting the schedule to
+        running.
+        """
+        handle = client.get_schedule_handle(schedule_id)
+        try:
+            description = await handle.describe()
+        except RPCError as e:
+            if e.status == RPCStatusCode.NOT_FOUND:
+                return None
+            if e.status in _CONNECTION_ERRORS:
+                _invalidate_client_cache()
+            raise
+        return description.schedule.state
 
     async def _create_or_update_schedule(
         self,

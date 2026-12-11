@@ -2,6 +2,7 @@
 
 Covers:
 - Sync scheduled triggers on publish (create, update, stale deletion)
+- Republish keeps an existing schedule's state (e.g. an operator pause)
 - Delete all triggers for workflow (prefix scan)
 - Graceful Temporal unavailability
 - Non-scheduled triggers ignored
@@ -131,10 +132,11 @@ def _make_mock_client(
     """Create a mock Temporal client with schedule handle methods."""
     client = MagicMock()
 
-    # Mock schedule handle
+    # Mock schedule handle; by default no existing schedule is described
     handle = AsyncMock()
     handle.delete = AsyncMock()
     handle.update = AsyncMock()
+    handle.describe = AsyncMock(side_effect=RPCError("Schedule not found", RPCStatusCode.NOT_FOUND, b""))
 
     client.get_schedule_handle = MagicMock(return_value=handle)
     client.create_schedule = AsyncMock()
@@ -437,6 +439,80 @@ class TestSyncScheduledTriggers:
             )
 
         assert exc_info.value.__cause__ is not None
+
+
+class TestSyncPreservesScheduleState:
+    """Republish must keep the current state of an existing schedule.
+
+    An operator can pause a schedule directly in Temporal. Republishing the
+    workflow updates the schedule in place; that update must carry the
+    existing schedule's state instead of resetting it to running.
+    """
+
+    async def test_sync_keeps_paused_state_of_existing_schedule(self) -> None:
+        """A schedule paused in Temporal stays paused when its workflow is republished."""
+        client = _make_mock_client()
+        paused_state = ScheduleState(paused=True, note="paused to reduce load")
+        description = MagicMock()
+        description.schedule.state = paused_state
+        handle = client.get_schedule_handle.return_value
+        handle.describe = AsyncMock(return_value=description)
+        # The schedule exists, so create falls through to update.
+        client.create_schedule = AsyncMock(side_effect=RPCError("already exists", RPCStatusCode.ALREADY_EXISTS, b""))
+
+        service = ScheduledTriggerService(temporal_client=client)
+        definition = _make_workflow_definition(triggers=[_make_scheduled_trigger("trigger_1")])
+
+        count = await service.sync_scheduled_triggers(
+            workflow_id="wf-123",
+            workflow_definition=definition,
+        )
+
+        assert count == 1
+        handle.describe.assert_awaited_once()
+        handle.update.assert_called_once()
+        updater_fn = handle.update.call_args[0][0]
+        update_result = updater_fn(MagicMock())
+        assert update_result.schedule.state.paused is True
+        assert update_result.schedule.state.note == "paused to reduce load"
+
+    async def test_sync_creates_missing_schedule_running(self) -> None:
+        """A schedule that does not exist yet is looked up and created running."""
+        client = _make_mock_client()
+        handle = client.get_schedule_handle.return_value
+
+        service = ScheduledTriggerService(temporal_client=client)
+        definition = _make_workflow_definition(triggers=[_make_scheduled_trigger("trigger_1")])
+
+        count = await service.sync_scheduled_triggers(
+            workflow_id="wf-123",
+            workflow_definition=definition,
+        )
+
+        assert count == 1
+        handle.describe.assert_awaited_once()
+        client.create_schedule.assert_called_once()
+        schedule = client.create_schedule.call_args[0][1]
+        assert schedule.state.paused is False
+        handle.update.assert_not_called()
+
+    async def test_sync_describe_error_wraps_as_sync_error(self) -> None:
+        """A describe failure other than not-found must fail the sync, not reset the state."""
+        client = _make_mock_client()
+        handle = client.get_schedule_handle.return_value
+        handle.describe = AsyncMock(side_effect=RPCError("internal", RPCStatusCode.INTERNAL, b""))
+
+        service = ScheduledTriggerService(temporal_client=client)
+        definition = _make_workflow_definition(triggers=[_make_scheduled_trigger("trigger_1")])
+
+        with pytest.raises(ScheduledTriggerSyncError) as exc_info:
+            await service.sync_scheduled_triggers(
+                workflow_id="wf-123",
+                workflow_definition=definition,
+            )
+
+        assert isinstance(exc_info.value.__cause__, RPCError)
+        client.create_schedule.assert_not_called()
 
 
 class TestDeleteTriggersForWorkflow:
