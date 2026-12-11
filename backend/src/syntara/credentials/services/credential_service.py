@@ -13,7 +13,7 @@ from uuid import UUID
 import structlog
 from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives.serialization import load_pem_private_key, load_ssh_private_key
-from sqlalchemy import Select, case, func, literal_column, or_
+from sqlalchemy import Select, case, func, literal_column, or_, true
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import selectinload
 from sqlmodel import select
@@ -813,17 +813,23 @@ class CredentialService(UserReferenceResolverMixin, BaseService):
         return refs
 
     @staticmethod
-    def _latest_workflow_versions_subquery() -> Any:  # noqa: ANN401
-        """Subquery returning (workflow_id, max_version) for non-deleted workflow versions."""
+    def _latest_workflow_version_lateral() -> Any:  # noqa: ANN401
+        """Lateral subquery yielding the newest workflow definition per workflow.
+
+        Correlated to the surrounding workflow row, it reads a single version
+        row per workflow through the unique (workflow_id, version) index, so
+        credential lookups never scan the full version history.
+        """
+        from syntara.workflows.models.workflow import Workflow  # noqa: PLC0415
         from syntara.workflows.models.workflow_version import WorkflowVersion  # noqa: PLC0415
 
         return (
-            select(
-                WorkflowVersion.workflow_id,
-                func.max(WorkflowVersion.version).label("max_version"),
-            )
-            .group_by(WorkflowVersion.workflow_id)  # type: ignore[arg-type]
-            .subquery()
+            select(WorkflowVersion.workflow_definition)
+            .where(WorkflowVersion.workflow_id == Workflow.id)
+            .order_by(WorkflowVersion.version.desc())  # type: ignore[attr-defined]
+            .limit(1)
+            .correlate(Workflow)
+            .lateral("latest_version")
         )
 
     async def get_workflow_counts(
@@ -832,7 +838,9 @@ class CredentialService(UserReferenceResolverMixin, BaseService):
         """Count workflows referencing each credential in a single SQL query.
 
         Uses PostgreSQL jsonb_path_exists with SUM(CASE) to count per-credential
-        in one query against the latest workflow versions.
+        in one query against the latest workflow versions. The latest version is
+        fetched per workflow via a lateral join driven by the (project-scoped)
+        workflow table, so the JSONPath filter only runs on latest versions.
 
         Args:
             credential_ids: List of credential UUIDs to count for.
@@ -843,12 +851,11 @@ class CredentialService(UserReferenceResolverMixin, BaseService):
 
         """
         from syntara.workflows.models.workflow import Workflow  # noqa: PLC0415
-        from syntara.workflows.models.workflow_version import WorkflowVersion  # noqa: PLC0415
 
         if not credential_ids:
             return {}
 
-        latest_version = self._latest_workflow_versions_subquery()
+        latest_version = self._latest_workflow_version_lateral()
 
         # Build SUM(CASE WHEN jsonb_path_exists(...) THEN 1 ELSE 0 END) per credential
         count_columns = [
@@ -856,7 +863,7 @@ class CredentialService(UserReferenceResolverMixin, BaseService):
                 case(
                     (
                         func.jsonb_path_exists(
-                            WorkflowVersion.workflow_definition,
+                            latest_version.c.workflow_definition,
                             _credential_jsonpath(cid),
                         ),
                         1,
@@ -867,16 +874,7 @@ class CredentialService(UserReferenceResolverMixin, BaseService):
             for cid in credential_ids
         ]
 
-        stmt = (
-            select(*count_columns)
-            .select_from(Workflow)
-            .join(latest_version, Workflow.id == latest_version.c.workflow_id)
-            .join(
-                WorkflowVersion,
-                (WorkflowVersion.workflow_id == latest_version.c.workflow_id)
-                & (WorkflowVersion.version == latest_version.c.max_version),
-            )
-        )
+        stmt = select(*count_columns).select_from(Workflow).join(latest_version, true())
         if project_id is not None:
             stmt = stmt.where(Workflow.project_id == project_id)
 
@@ -901,7 +899,10 @@ class CredentialService(UserReferenceResolverMixin, BaseService):
         """Query latest workflow definitions that reference any of the given credential IDs.
 
         Uses PostgreSQL jsonb_path_exists for precise JSON-level matching,
-        avoiding false positives from substring matches on UUIDs.
+        avoiding false positives from substring matches on UUIDs. The latest
+        version is fetched per workflow via a lateral join driven by the
+        (project-scoped) workflow table, so the JSONPath filter only runs on
+        latest versions.
 
         Args:
             credential_ids: Credential UUIDs to filter by.
@@ -912,32 +913,27 @@ class CredentialService(UserReferenceResolverMixin, BaseService):
 
         """
         from syntara.workflows.models.workflow import Workflow  # noqa: PLC0415
-        from syntara.workflows.models.workflow_version import WorkflowVersion  # noqa: PLC0415
 
-        latest_version = self._latest_workflow_versions_subquery()
+        latest_version = self._latest_workflow_version_lateral()
 
         stmt = (
             select(  # type: ignore[call-overload]
                 Workflow.id,
                 Workflow.name,
-                WorkflowVersion.workflow_definition,
+                latest_version.c.workflow_definition,
                 Workflow.description,
                 Workflow.created_by,
                 Workflow.created_at,
             )
-            .join(latest_version, Workflow.id == latest_version.c.workflow_id)
-            .join(
-                WorkflowVersion,
-                (WorkflowVersion.workflow_id == latest_version.c.workflow_id)
-                & (WorkflowVersion.version == latest_version.c.max_version),
-            )
+            .select_from(Workflow)
+            .join(latest_version, true())
         )
 
         # Use jsonb_path_exists for precise credential_id matching (PostgreSQL 12+)
         # literal_column with ::jsonpath cast avoids asyncpg VARCHAR type mismatch
         jsonpath_conditions = [
             func.jsonb_path_exists(
-                WorkflowVersion.workflow_definition,
+                latest_version.c.workflow_definition,
                 _credential_jsonpath(cid),
             )
             for cid in credential_ids
