@@ -134,12 +134,13 @@ class BaseWebSocketStreamingHandler(ABC):
         self,
         session_state: dict[str, Any],  # noqa: ARG002
         client: StreamClient,  # noqa: ARG002
-    ) -> Callable[[], Awaitable[None]] | None:
+    ) -> Callable[[], Awaitable[bool | None]] | None:
         """Return an async callback invoked when XREAD returns no events.
 
         Override to perform periodic checks (e.g. cancellation detection)
         during idle periods of the event stream.  The callback may raise
-        to abort streaming.
+        to abort streaming, or return True to stop streaming gracefully
+        (the stream ends and the connection closes normally).
 
         Args:
             session_state: Session state dict from create_session_state
