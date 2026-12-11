@@ -192,9 +192,13 @@ def resolve_trigger_node(
 ) -> tuple[str, dict[str, Any]]:
     """Resolve a trigger node from a workflow definition.
 
+    An empty trigger_node_id means no trigger was selected and resolves to
+    the workflow's default trigger (the first one, matching the convention
+    used for built-in workflow runs).
+
     Args:
         workflow_def: Complete workflow definition dict.
-        trigger_node_id: Trigger node ID to look up.
+        trigger_node_id: Trigger node ID to look up; empty means use the default trigger.
 
     Returns:
         Tuple of (resolved trigger_node_id, trigger node dict).
@@ -203,9 +207,14 @@ def resolve_trigger_node(
         SafeValueError: If no matching trigger is found.
 
     """
-    for trigger in workflow_def.get("triggers", []):
-        if trigger.get("id") == trigger_node_id:
-            return trigger_node_id, trigger
+    if not trigger_node_id:
+        triggers = workflow_def.get("triggers", [])
+        if triggers and triggers[0].get("id"):
+            return str(triggers[0]["id"]), triggers[0]
+    else:
+        for trigger in workflow_def.get("triggers", []):
+            if trigger.get("id") == trigger_node_id:
+                return trigger_node_id, trigger
     msg = f"Specified trigger_node_id '{trigger_node_id}' not found in workflow triggers"
     raise SafeValueError(msg)
 

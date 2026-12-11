@@ -316,6 +316,62 @@ class TestTriggerSelection:
                 trigger_node_id="nonexistent_trigger",
             )
 
+    @pytest.mark.asyncio
+    async def test_start_workflow_with_empty_trigger_node_id_uses_single_trigger(self) -> None:
+        """An empty trigger_node_id means no trigger was selected; use the workflow's only trigger."""
+        workflow_def = {
+            "schema_version": "2.0.0",
+            "triggers": [
+                {"id": "manual_1", "type": "manual_trigger", "parameters": {}},
+            ],
+            "nodes": [],
+            "edges": [],
+        }
+
+        mock_client = Mock()
+        mock_handle = Mock()
+        mock_handle.first_execution_run_id = "run-empty-trigger"
+        mock_client.start_workflow = AsyncMock(return_value=mock_handle)
+
+        service = TemporalExecutionService(temporal_client=mock_client, task_queue="test-queue")
+
+        result = await service.start_workflow(
+            workflow_def=workflow_def,
+            workflow_name="test-workflow",
+            trigger_node_id="",
+        )
+
+        assert result.status == "running"
+        assert self._get_trigger_node_id_from_call(mock_client) == "manual_1"
+
+    @pytest.mark.asyncio
+    async def test_start_workflow_with_empty_trigger_node_id_uses_first_trigger(self) -> None:
+        """With several triggers and none selected, default to the first trigger."""
+        multi_trigger_workflow = {
+            "schema_version": "2.0.0",
+            "triggers": [
+                {"id": "eda_1", "type": "eda_trigger", "parameters": {"webhook_path": "my-hook"}},
+                {"id": "manual_1", "type": "manual_trigger", "parameters": {}},
+            ],
+            "nodes": [],
+            "edges": [],
+        }
+
+        mock_client = Mock()
+        mock_handle = Mock()
+        mock_handle.first_execution_run_id = "run-empty-trigger-multi"
+        mock_client.start_workflow = AsyncMock(return_value=mock_handle)
+
+        service = TemporalExecutionService(temporal_client=mock_client, task_queue="test-queue")
+
+        await service.start_workflow(
+            workflow_def=multi_trigger_workflow,
+            workflow_name="multi-trigger-workflow",
+            trigger_node_id="",
+        )
+
+        assert self._get_trigger_node_id_from_call(mock_client) == "eda_1"
+
 
 class TestCreateTemporalExecutionService:
     """Test factory function for creating execution service."""
