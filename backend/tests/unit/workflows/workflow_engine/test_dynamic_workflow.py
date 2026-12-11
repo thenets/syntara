@@ -1901,6 +1901,109 @@ class TestConvergeIntermediateFailure:
         assert wf.failed_nodes["converge_node"] == "already failed"
 
 
+class TestConvergeLoopBranchFailure:
+    """A loop-body failure must be handled like a failure of the branch it runs in."""
+
+    @staticmethod
+    def _build_loop_branch_converge_graph() -> WorkflowGraph:
+        """Build an any/n_required=2 converge whose first branch runs a loop.
+
+        trigger -> loop -(iterate)-> http_body
+        trigger -> node_b -> converge_node
+        trigger -> node_c -> converge_node
+        loop -(complete)-> converge_node -> node_d
+
+        The iterate back-edge to the loop is intentionally absent, matching
+        graphs built from definitions where feedback edges are stripped.
+        """
+        backend = InMemoryGraphBackend()
+        backend.add_node("trigger", {"id": "trigger", "type": "manual_trigger", "parameters": {}})
+        backend.add_node(
+            "loop",
+            {"id": "loop", "type": "loop", "parameters": {"type": "for_each", "items": ["item-0"]}},
+        )
+        backend.add_node(
+            "http_body",
+            {
+                "id": "http_body",
+                "type": "http_request",
+                "parameters": {"method": "GET", "url": "https://example.com"},
+            },
+        )
+        backend.add_node("node_b", {"id": "node_b", "type": "script_python", "parameters": {}})
+        backend.add_node("node_c", {"id": "node_c", "type": "script_python", "parameters": {}})
+        backend.add_node(
+            "converge_node",
+            {"id": "converge_node", "type": "converge", "parameters": {"strategy": "any", "n_required": 2}},
+        )
+        backend.add_node("node_d", {"id": "node_d", "type": "script_python", "parameters": {}})
+        backend.add_edge("trigger", "loop", None)
+        backend.add_edge("trigger", "node_b", None)
+        backend.add_edge("trigger", "node_c", None)
+        backend.add_edge("loop", "http_body", {"from_port": "iterate"})
+        backend.add_edge("loop", "converge_node", {"from_port": "complete"})
+        backend.add_edge("node_b", "converge_node", None)
+        backend.add_edge("node_c", "converge_node", None)
+        backend.add_edge("converge_node", "node_d", None)
+        return WorkflowGraph(backend)
+
+    def test_converge_branch_nodes_index_includes_loop_body_steps(self) -> None:
+        """Steps reached through a loop's iterate port are indexed like their branch."""
+        wf = _make_workflow()
+        graph = self._build_loop_branch_converge_graph()
+
+        wf._build_converge_branch_nodes_index(graph)
+
+        for branch_id in ("loop", "http_body", "node_b", "node_c"):
+            assert branch_id in wf._converge_branch_nodes, f"{branch_id} missing from index"
+            assert "converge_node" in wf._converge_branch_nodes[branch_id]
+        assert "trigger" not in wf._converge_branch_nodes
+
+    def test_any_converge_body_failure_outcome_matches_no_loop_variant(self) -> None:
+        """A failing step inside a 1-item loop branch ends like a directly failing branch.
+
+        The converge gate is satisfied by the two successful branches, so the
+        failure is reconciled by the converge: it is scheduled, downstream
+        work stays reachable, and the execution ends completed_with_errors —
+        the same outcome as the same graph with the failing step placed
+        directly on the branch.
+        """
+        graph = self._build_loop_branch_converge_graph()
+        wf = _make_workflow()
+        wf._build_converge_branch_nodes_index(graph)
+        wf.loop_body_map["http_body"] = "loop"
+        wf.node_control_data["loop"] = {"current_index": 0}
+        wf.resolver.set_namespace("loop", {"status": "completed"})
+
+        pending: dict[str, asyncio.Task[Any]] = {}
+        wf._handle_node_failure("http_body", Exception("HTTP 500"), graph, pending)
+
+        wf.resolver.set_namespace("node_b", {"status": "completed"})
+        wf.resolver.set_namespace("node_c", {"status": "completed"})
+        _run_schedule_successors(wf, "node_c", graph, pending)
+
+        assert "converge_node" in pending
+        assert "node_d" not in wf.skipped_nodes
+        assert wf._has_unhandled_failure is False
+        loop_variant_status = wf._build_result("exec-loop-1", include_node_results=False)["status"]
+
+        # The no-loop variant: the failing step sits directly on the branch.
+        plain_graph = _build_three_branch_converge_graph({"strategy": "any", "n_required": 2})
+        wf_plain = _make_workflow()
+        wf_plain._build_converge_branch_nodes_index(plain_graph)
+
+        pending_plain: dict[str, asyncio.Task[Any]] = {}
+        wf_plain._handle_node_failure("node_a", Exception("HTTP 500"), plain_graph, pending_plain)
+        wf_plain.resolver.set_namespace("node_b", {"status": "completed"})
+        wf_plain.resolver.set_namespace("node_c", {"status": "completed"})
+        _run_schedule_successors(wf_plain, "node_c", plain_graph, pending_plain)
+
+        assert "converge_node" in pending_plain
+        no_loop_status = wf_plain._build_result("exec-plain-1", include_node_results=False)["status"]
+
+        assert loop_variant_status == no_loop_status == "completed_with_errors"
+
+
 class TestDetachInFlightPredecessors:
     """Test that _detach_in_flight_predecessors correctly marks in-flight predecessors as detached."""
 
