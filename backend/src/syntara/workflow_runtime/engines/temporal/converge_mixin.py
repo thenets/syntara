@@ -150,6 +150,50 @@ class WorkflowConvergeMixin:
                 self._converge_timeout_handler(converge_id, graph, timeout_seconds, pending_tasks)
             )
 
+    def _check_converges_after_branch_skip(
+        self,
+        skipped_node_id: str,
+        graph: WorkflowGraph,
+        pending_tasks: dict[str, asyncio.Task[Any]],
+    ) -> None:
+        """Re-evaluate converge gates downstream of a node that was just skipped.
+
+        Skip propagation deliberately steps over converge nodes: their fate is
+        decided by their convergence strategy, not by predecessor state alone.
+        A gate is normally re-checked when one of the converge's predecessors
+        completes, but when the last unresolved predecessor is instead skipped
+        on a non-taken branch there is no completion event to trigger that
+        check, and the converge would strand until the final unreachable-node
+        pass. Walk downstream through skipped/failed intermediates and run the
+        strategy-aware gate evaluation for each converge found, scheduling the
+        converge when the gate is now satisfied.
+        """
+        visited: set[str] = set()
+        queue: collections.deque[str] = collections.deque([skipped_node_id])
+
+        while queue:
+            current_id = queue.popleft()
+            if current_id in visited:
+                continue
+            visited.add(current_id)
+
+            current_node = graph.get_node(current_id)
+            if (
+                current_node.type == NodeType.CONVERGE
+                and current_id not in self.skipped_nodes
+                and current_id not in self.failed_nodes
+                and current_id not in pending_tasks
+                and not self.resolver.has_namespace(current_id)
+            ):
+                gate_resolved = self._handle_converge_successor(current_id, current_node, graph, pending_tasks)
+                if not gate_resolved:
+                    workflow.logger.info(f"Scheduling node: {current_id} (type: {current_node.type})")
+                    pending_tasks[current_id] = asyncio.create_task(self._execute_node(node=current_node, graph=graph))
+                    self._handle_converge_timeout(current_id, graph, pending_tasks)
+
+            if current_id in self.skipped_nodes or current_id in self.failed_nodes:
+                queue.extend(graph.get_successors(current_id))
+
     def _check_converge_successors(
         self,
         failed_node_id: str,
