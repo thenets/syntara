@@ -7,7 +7,7 @@ timeout handling, and incomplete-predecessor skipping.
 import asyncio
 import collections
 from datetime import timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from temporalio import workflow
 
@@ -28,6 +28,12 @@ from syntara.workflow_core.models import (
     NodeType,
 )
 from syntara.workflow_core.utils.namespace_resolver import NamespaceResolver
+
+# Version marker for eagerly expiring approval requests of branches an
+# ANY-strategy gate has just detached. In-flight executions replay this code
+# path; scheduling the cleanup activities without the guard would diverge from
+# their history and fail the workflow task.
+_EXPIRE_SUPERSEDED_APPROVALS_PATCH = "expire-superseded-branch-approvals"
 
 
 class WorkflowConvergeMixin:
@@ -60,6 +66,13 @@ class WorkflowConvergeMixin:
 
     # Methods provided by OrchestratorWorkflow (resolved via MRO)
     def _are_predecessors_complete(self, node_id: str, graph: WorkflowGraph) -> bool: ...  # type: ignore[empty-body]
+
+    if TYPE_CHECKING:
+        # Declared for typing only: a plain stub method here would sit before
+        # WorkflowApprovalMixin in the MRO and shadow its implementation.
+        def _schedule_superseded_approval_expiry(
+            self, converge_node_id: str, detached_node_ids: list[str], graph: WorkflowGraph
+        ) -> None: ...
 
     def _source_temporal_activity_id(self, node: ActivityNode) -> str: ...  # type: ignore[empty-body]
 
@@ -535,6 +548,7 @@ class WorkflowConvergeMixin:
         strategy = successor.parameters.get("strategy", ConvergeStrategy.ALL)
         if strategy == ConvergeStrategy.ANY:
             self._skip_incomplete_predecessors(node_id, graph, "n_required met", pending_tasks)
+            superseded: list[str] = []
             for branch_node_id, converge_ids in self._converge_branch_nodes.items():
                 if (
                     node_id in converge_ids
@@ -543,6 +557,12 @@ class WorkflowConvergeMixin:
                     and not self._is_selected_retry_path_node(branch_node_id, graph)
                 ):
                     self._detached_nodes.add(branch_node_id)
+                    superseded.append(branch_node_id)
+            if superseded and workflow.patched(_EXPIRE_SUPERSEDED_APPROVALS_PATCH):
+                # The gate no longer waits on these branches: their pending
+                # approvals must stop being decidable now, not when the
+                # workflow reaches its terminal state.
+                self._schedule_superseded_approval_expiry(node_id, superseded, graph)
 
         return False
 
