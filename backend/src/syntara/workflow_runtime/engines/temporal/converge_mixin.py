@@ -29,6 +29,12 @@ from syntara.workflow_core.models import (
 )
 from syntara.workflow_core.utils.namespace_resolver import NamespaceResolver
 
+# Version marker for counting failed branches toward an "any" converge gate.
+# Histories recorded before this patch gate on successful branches only and
+# fail the converge when the quorum cannot be met, so replay must keep the
+# original behaviour until every workflow that started earlier has finished.
+_ANY_CONVERGE_FAILED_BRANCHES_PATCH = "any-converge-failed-branches-count"
+
 
 class WorkflowConvergeMixin:
     """Mixin encapsulating converge node orchestration logic.
@@ -205,6 +211,21 @@ class WorkflowConvergeMixin:
                         pending_tasks,
                         upstream_failure_id=failed_node_id,
                     )
+                    if (
+                        pending_tasks is not None
+                        and succ_id not in pending_tasks
+                        and succ_id not in self.failed_nodes
+                        and succ_id not in self.skipped_nodes
+                        and self._failed_branches_count_toward_any_gate()
+                        and succ_node.parameters.get("strategy", ConvergeStrategy.ALL) == ConvergeStrategy.ANY
+                        and self._are_predecessors_complete(succ_id, graph)
+                    ):
+                        # A failing branch can be the last event a waiting
+                        # converge sees. "any" gates count that branch as
+                        # finished, so the failure releases the converge
+                        # instead of leaving it unrun.
+                        self._release_any_converge(succ_id, graph, pending_tasks)
+                        pending_tasks[succ_id] = asyncio.create_task(self._execute_node(succ_node, graph))
                 elif succ_id in self.skipped_nodes or succ_id in self.failed_nodes:
                     queue.append(succ_id)
 
@@ -284,6 +305,11 @@ class WorkflowConvergeMixin:
 
         if self._all_predecessors_terminal(predecessor_ids) and not self._are_predecessors_complete(converge_id, graph):
             n_req = converge_node.parameters.get("n_required", "?")
+            if strategy == ConvergeStrategy.ANY and self._failed_branches_count_toward_any_gate():
+                # An "any" gate counts every branch that finished, succeeded or
+                # not; skipped branches stay excluded.
+                finished = self._count_terminal_gate_predecessors(predecessor_ids)
+                return f"Converge node {converge_id}: required {n_req} branches to finish, got {finished}"
             successes = self._count_successful_predecessors(predecessor_ids)
             return (
                 f"Converge node {converge_id}: required {n_req} successful branches, "
@@ -355,8 +381,15 @@ class WorkflowConvergeMixin:
             return self._all_predecessors_terminal(predecessor_ids)
 
         n_required = resolved_parameters.get("n_required")
-        if n_required is not None and self._count_successful_predecessors(predecessor_ids) >= int(n_required):
-            return True
+        if n_required is not None:
+            count_failed = self._failed_branches_count_toward_any_gate()
+            finished = (
+                self._count_terminal_gate_predecessors(predecessor_ids)
+                if count_failed
+                else self._count_successful_predecessors(predecessor_ids)
+            )
+            if finished >= int(n_required):
+                return True
         return self._all_predecessors_terminal(predecessor_ids)
 
     def _retry_converge_gate_failure(
@@ -392,16 +425,25 @@ class WorkflowConvergeMixin:
         if not self._all_predecessors_terminal(predecessor_ids):
             return None
 
-        successes = self._count_successful_predecessors(predecessor_ids)
+        # An "any" gate counts every branch that finished, succeeded or not,
+        # once the failed-branch accounting patch applies to this run.
+        count_failed = is_any and self._failed_branches_count_toward_any_gate()
         if is_any:
             n_required = resolved_parameters.get("n_required")
             required = int(n_required) if n_required is not None else len(predecessor_ids) + 1
         else:
             required = len(predecessor_ids)
+        finished = (
+            self._count_terminal_gate_predecessors(predecessor_ids)
+            if count_failed
+            else self._count_successful_predecessors(predecessor_ids)
+        )
 
-        if successes < required:
+        if finished < required:
+            if count_failed:
+                return f"Converge node {node_id}: required {required} branches to finish, got {finished}"
             return (
-                f"Converge node {node_id}: required {required} successful branches, got {successes} (failures excluded)"
+                f"Converge node {node_id}: required {required} successful branches, got {finished} (failures excluded)"
             )
         return None
 
@@ -429,6 +471,34 @@ class WorkflowConvergeMixin:
             and not self._is_loop_still_iterating(p)
             and (p not in self.failed_nodes or p in self._cof_failed_nodes)
         )
+
+    def _failed_branches_count_toward_any_gate(self) -> bool:
+        """Return True for new executions; False when replaying pre-patch history.
+
+        An "any" converge gate counts a failed branch toward ``n_required``.
+        Workflows that started before that change replayed their gate
+        decisions with the old success-only accounting, so the new counting
+        must stay behind a version guard. Outside a Temporal workflow (unit
+        tests) this returns True so helpers exercise the new path by default.
+        """
+        if not workflow.in_workflow():
+            return True
+        return workflow.patched(_ANY_CONVERGE_FAILED_BRANCHES_PATCH)
+
+    def _count_terminal_gate_predecessors(self, predecessor_ids: list[str]) -> int:
+        """Count predecessors that finished, whether they succeeded or failed.
+
+        An "any"-strategy gate counts a branch toward ``n_required`` once it
+        reaches a terminal state. Skipped branches stay excluded: the gate
+        clamps to the reachable branches.
+        """
+        successes = self._count_successful_predecessors(predecessor_ids)
+        failures = sum(
+            1
+            for p in predecessor_ids
+            if p in self.failed_nodes and p not in self._cof_failed_nodes and p not in self.skipped_nodes
+        )
+        return successes + failures
 
     def _fail_converge_node(
         self,
@@ -494,6 +564,28 @@ class WorkflowConvergeMixin:
             timeout_task.cancel()
         self._check_converge_successors(node_id, graph, pending_tasks)
 
+    def _release_any_converge(
+        self,
+        node_id: str,
+        graph: WorkflowGraph,
+        pending_tasks: dict[str, asyncio.Task[Any]],
+    ) -> None:
+        """Skip not-started and detach in-flight branches once an "any" gate is met.
+
+        Called when a converge's quorum is satisfied: branches that never
+        started are marked skipped and in-flight ones are detached, so the
+        converge's successors run against the branches that finished.
+        """
+        self._skip_incomplete_predecessors(node_id, graph, "n_required met", pending_tasks)
+        for branch_node_id, converge_ids in self._converge_branch_nodes.items():
+            if (
+                node_id in converge_ids
+                and branch_node_id in pending_tasks
+                and not self.resolver.has_namespace(branch_node_id)
+                and not self._is_selected_retry_path_node(branch_node_id, graph)
+            ):
+                self._detached_nodes.add(branch_node_id)
+
     def _handle_converge_successor(
         self,
         node_id: str,
@@ -534,15 +626,7 @@ class WorkflowConvergeMixin:
         # Gate satisfied — for ANY, skip branches that haven't started and detach in-flight ones
         strategy = successor.parameters.get("strategy", ConvergeStrategy.ALL)
         if strategy == ConvergeStrategy.ANY:
-            self._skip_incomplete_predecessors(node_id, graph, "n_required met", pending_tasks)
-            for branch_node_id, converge_ids in self._converge_branch_nodes.items():
-                if (
-                    node_id in converge_ids
-                    and branch_node_id in pending_tasks
-                    and not self.resolver.has_namespace(branch_node_id)
-                    and not self._is_selected_retry_path_node(branch_node_id, graph)
-                ):
-                    self._detached_nodes.add(branch_node_id)
+            self._release_any_converge(node_id, graph, pending_tasks)
 
         return False
 
