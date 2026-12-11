@@ -1075,11 +1075,38 @@ class OrchestratorWorkflow(WorkflowRetryMixin, WorkflowConvergeMixin, WorkflowAp
                 if skipped_successor in taken_successors:
                     continue
                 if skipped_successor not in self.skipped_nodes:
+                    if self._converge_still_satisfiable(skipped_successor, graph):
+                        workflow.logger.info(
+                            f"Converge node {skipped_successor} left for gate evaluation "
+                            f"(non-taken port '{edge_port}', other predecessors may still satisfy it)"
+                        )
+                        continue
                     self.skipped_nodes.add(skipped_successor)
                     workflow.logger.info(
                         f"Node {skipped_successor} marked as skipped (on non-taken port '{edge_port}')"
                     )
                     self._mark_downstream_as_skipped(skipped_successor, graph)
+
+    def _converge_still_satisfiable(self, node_id: str, graph: WorkflowGraph) -> bool:
+        """Whether an any-strategy converge must not be skipped on an untaken branch.
+
+        A converge fed by several branches decides its own fate through gate
+        evaluation, so a single untaken edge must not skip it: while any
+        predecessor is still live it may yet satisfy ``n_required``. Skip only
+        once every predecessor is terminal and the gate can no longer be met.
+        """
+        node = graph.get_node(node_id)
+        if node.type != NodeType.CONVERGE:
+            return False
+        if node.parameters.get("strategy", ConvergeStrategy.ALL) != ConvergeStrategy.ANY:
+            return False
+        n_required = node.parameters.get("n_required")
+        if n_required is None:
+            return False
+        predecessor_ids = graph.get_predecessors(node_id)
+        if not self._all_predecessors_terminal(predecessor_ids):
+            return True
+        return self._count_successful_predecessors(predecessor_ids) >= int(n_required)
 
     def _setup_loop_namespace(self, loop_node_id: str) -> None:
         """Set up the loop namespace with current iteration data."""
@@ -1124,18 +1151,25 @@ class OrchestratorWorkflow(WorkflowRetryMixin, WorkflowConvergeMixin, WorkflowAp
         """Check whether a successor should be skipped (not scheduled).
 
         Side effects: marks remaining predecessors as skipped when an
-        'any' converge is satisfied.
+        'any' converge is satisfied, and un-skips a prematurely skipped
+        'any' converge whose gate may still be satisfied.
         """
         node_id = successor.id
 
-        if (
-            node_id in self.skipped_nodes
-            or node_id in pending_tasks
-            or (
-                self.resolver.has_namespace(node_id)
-                and not is_loop_iterate
-                and completed_node_id not in self.loop_body_map
-            )
+        if node_id in self.skipped_nodes:
+            # Only an any-strategy join may have been skipped prematurely while
+            # another predecessor could still satisfy its gate. Any other
+            # skipped converge (e.g. an all-strategy join on an untaken control
+            # port whose branch never fires) can never become completable, so
+            # its skip decision stands.
+            if self._converge_still_satisfiable(node_id, graph):
+                self.skipped_nodes.discard(node_id)
+                workflow.logger.info(f"Converge node {node_id} re-evaluated: gate may yet be satisfied, un-skipping")
+            else:
+                return True
+
+        if node_id in pending_tasks or (
+            self.resolver.has_namespace(node_id) and not is_loop_iterate and completed_node_id not in self.loop_body_map
         ):
             return True
 

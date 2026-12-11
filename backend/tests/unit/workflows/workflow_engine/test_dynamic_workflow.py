@@ -1391,6 +1391,152 @@ class TestConvergeAnyFailure:
 
 
 # ---------------------------------------------------------------------------
+# Tests: Parallel approvals feeding an any-strategy converge
+# ---------------------------------------------------------------------------
+
+
+def _build_parallel_approval_converge_graph(config: dict[str, Any]) -> WorkflowGraph:
+    """Build: trigger -> [approval_a, approval_b]; approved ports -> converge -> node_c."""
+    backend = InMemoryGraphBackend()
+    backend.add_node("trigger", {"id": "trigger", "type": "manual_trigger", "parameters": {}})
+    backend.add_node("approval_a", {"id": "approval_a", "type": "approval", "parameters": {}})
+    backend.add_node("approval_b", {"id": "approval_b", "type": "approval", "parameters": {}})
+    backend.add_node("converge_node", {"id": "converge_node", "type": "converge", "parameters": config})
+    backend.add_node("node_c", {"id": "node_c", "type": "script_python", "parameters": {}})
+    backend.add_edge("trigger", "approval_a", None)
+    backend.add_edge("trigger", "approval_b", None)
+    backend.add_edge("approval_a", "converge_node", {"from_port": "approved"})
+    backend.add_edge("approval_b", "converge_node", {"from_port": "approved"})
+    backend.add_edge("converge_node", "node_c", None)
+    return WorkflowGraph(backend)
+
+
+class TestApprovalConvergeAnyRejectThenApprove:
+    """Two parallel approvals feed an any-strategy converge; one is rejected first.
+
+    A rejection routes away from the converge port, but the other approval can
+    still satisfy the gate when it is granted. The rejection alone must not
+    permanently mark the join (or anything after it) as skipped.
+    """
+
+    def _reject_approval_a(self, wf: OrchestratorWorkflow) -> None:
+        """Record approval_a completing with a rejected decision."""
+        wf.resolver.set_namespace("approval_a", {"status": "completed", "decision": "rejected"})
+        wf.node_control_data["approval_a"] = {"next_port": "rejected"}
+
+    def test_rejected_approval_leaves_converge_awaiting_other_branch(self) -> None:
+        """A rejection must not skip an any-strategy converge while the other branch is live."""
+        graph = _build_parallel_approval_converge_graph({"strategy": "any", "n_required": 1})
+        wf = _make_workflow()
+        self._reject_approval_a(wf)
+        pending: dict[str, asyncio.Task[Any]] = {}
+
+        _run_schedule_successors(wf, "approval_a", graph, pending)
+
+        assert "converge_node" not in wf.skipped_nodes
+        assert "node_c" not in wf.skipped_nodes
+
+    def test_reject_then_approve_runs_converge_and_post_join(self) -> None:
+        """Once the second approval is granted, the join and post-join nodes run."""
+        graph = _build_parallel_approval_converge_graph({"strategy": "any", "n_required": 1})
+        wf = _make_workflow()
+        self._reject_approval_a(wf)
+        pending: dict[str, asyncio.Task[Any]] = {}
+
+        _run_schedule_successors(wf, "approval_a", graph, pending)
+        assert "converge_node" not in wf.skipped_nodes
+
+        wf.resolver.set_namespace("approval_b", {"status": "completed", "decision": "approved"})
+        wf.node_control_data["approval_b"] = {"next_port": "approved"}
+        _run_schedule_successors(wf, "approval_b", graph, pending)
+
+        assert "converge_node" in pending, "converge should be scheduled once the gate is satisfied"
+        assert "converge_node" not in wf.skipped_nodes
+        assert "node_c" not in wf.skipped_nodes
+
+        wf.resolver.set_namespace("converge_node", {"status": "completed"})
+        _run_schedule_successors(wf, "converge_node", graph, pending)
+
+        assert "node_c" in pending
+        assert "node_c" not in wf.skipped_nodes
+
+    def test_converge_still_skipped_once_gate_unreachable(self) -> None:
+        """When every predecessor is terminal and n_required cannot be met, the join is skipped."""
+        graph = _build_parallel_approval_converge_graph({"strategy": "any", "n_required": 2})
+        wf = _make_workflow(failed_nodes={"approval_b": "error b"})
+        self._reject_approval_a(wf)
+        wf.resolver.set_namespace("approval_b", {"status": "failed", "error": "error b"})
+        pending: dict[str, asyncio.Task[Any]] = {}
+
+        _run_schedule_successors(wf, "approval_a", graph, pending)
+
+        assert "converge_node" in wf.skipped_nodes
+        assert "node_c" in wf.skipped_nodes
+
+    def test_late_approval_recovers_prematurely_skipped_converge(self) -> None:
+        """A join already recorded as skipped is un-skipped when the gate can still be met.
+
+        The join can end up in skipped_nodes before the second branch's decision
+        arrives (e.g. a skip recorded ahead of gate evaluation). Once the other
+        approval grants, the recorded skip must be undone so the join and the
+        post-join nodes run instead of being silently discarded.
+        """
+        graph = _build_parallel_approval_converge_graph({"strategy": "any", "n_required": 1})
+        wf = _make_workflow()
+        self._reject_approval_a(wf)
+        pending: dict[str, asyncio.Task[Any]] = {}
+
+        # The join was marked skipped before the second branch could weigh in.
+        wf.skipped_nodes.add("converge_node")
+
+        wf.resolver.set_namespace("approval_b", {"status": "completed", "decision": "approved"})
+        wf.node_control_data["approval_b"] = {"next_port": "approved"}
+        assert "converge_node" in wf.skipped_nodes
+        _run_schedule_successors(wf, "approval_b", graph, pending)
+
+        assert "converge_node" not in wf.skipped_nodes
+        assert "converge_node" in pending, "prematurely skipped join must be scheduled once the gate is met"
+
+        wf.resolver.set_namespace("converge_node", {"status": "completed"})
+        _run_schedule_successors(wf, "converge_node", graph, pending)
+
+        assert "node_c" in pending
+        assert "node_c" not in wf.skipped_nodes
+
+
+# ---------------------------------------------------------------------------
+# Tests: All-strategy join on an approval's untaken port
+# ---------------------------------------------------------------------------
+
+
+class TestApprovalConvergeAllUntakenPort:
+    """An all-strategy join on an approval's untaken port must stay skipped.
+
+    Once the approved edge of a rejected approval never fires, the join can
+    never gather every branch, so its skip decision is final — even when the
+    other predecessor later completes and routes into it.
+    """
+
+    def test_all_converge_stays_skipped_when_other_predecessor_completes(self) -> None:
+        graph = _build_parallel_approval_converge_graph({"strategy": "all"})
+        wf = _make_workflow()
+        wf.resolver.set_namespace("approval_a", {"status": "completed", "decision": "rejected"})
+        wf.node_control_data["approval_a"] = {"next_port": "rejected"}
+        pending: dict[str, asyncio.Task[Any]] = {}
+
+        _run_schedule_successors(wf, "approval_a", graph, pending)
+        assert "converge_node" in wf.skipped_nodes
+
+        wf.resolver.set_namespace("approval_b", {"status": "completed", "decision": "approved"})
+        wf.node_control_data["approval_b"] = {"next_port": "approved"}
+        _run_schedule_successors(wf, "approval_b", graph, pending)
+
+        assert "converge_node" in wf.skipped_nodes
+        assert "converge_node" not in pending
+        assert "node_c" in wf.skipped_nodes
+
+
+# ---------------------------------------------------------------------------
 # Tests: Converge ALL failure semantics
 # ---------------------------------------------------------------------------
 
