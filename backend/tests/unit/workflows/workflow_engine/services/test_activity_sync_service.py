@@ -11,7 +11,11 @@ from uuid import UUID, uuid4
 import pytest
 from sqlalchemy import Select
 from temporalio.api.enums.v1 import EventType
-from temporalio.client import WorkflowExecutionStatus, WorkflowQueryRejectedError
+from temporalio.client import (
+    WorkflowExecutionStatus,
+    WorkflowQueryRejectedError,
+    WorkflowUpdateFailedError,
+)
 from temporalio.exceptions import ApplicationError
 from temporalio.service import RPCError, RPCStatusCode
 
@@ -6567,6 +6571,36 @@ class TestResolveActivityControl:
         )
 
         assert result is None
+
+    @pytest.mark.asyncio
+    async def test_control_update_failure_returns_no_control(self) -> None:
+        """A failed update must degrade to no control data, not kill the monitor."""
+        handle = AsyncMock()
+        handle.query.return_value = None
+        handle.execute_update.side_effect = WorkflowUpdateFailedError(
+            ApplicationError("timed out waiting for control data")
+        )
+
+        result = await self.service._resolve_activity_control(
+            handle,
+            "condition-1",
+            {"status": ActivityStatus.COMPLETED},
+            self._existing(),
+        )
+
+        assert result is None
+
+    @pytest.mark.asyncio
+    async def test_fetch_completed_activity_control_swallows_update_failure(self) -> None:
+        handle = AsyncMock()
+        handle.execute_update.side_effect = WorkflowUpdateFailedError(
+            ApplicationError("timed out waiting for control data")
+        )
+
+        result = await self.service._fetch_completed_activity_control(handle, "condition-1", None)
+
+        assert result is None
+        handle.query.assert_not_awaited()
 
 
 class TestActivitySyncPreservesIoOnQueryFailure:

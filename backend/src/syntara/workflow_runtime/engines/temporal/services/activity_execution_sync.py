@@ -119,6 +119,13 @@ class ActivityExecutionSyncMixin:
         except ApplicationError:
             logger.warning("Workflow update for activity control timed out", activity_id=activity_id)
             return None
+        except TemporalError:
+            # execute_update can fail outright (WorkflowUpdateFailedError) when
+            # the workflow's internal wait for the control data expires. Control
+            # data is optional routing input: degrade to None so the sync, and
+            # with it the monitor loop, keeps running instead of aborting.
+            logger.warning("Workflow update for activity control failed", activity_id=activity_id)
+            return None
 
     async def _query_activity_io(
         self,
