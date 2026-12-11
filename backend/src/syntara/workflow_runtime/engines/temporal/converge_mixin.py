@@ -29,6 +29,19 @@ from syntara.workflow_core.models import (
 )
 from syntara.workflow_core.utils.namespace_resolver import NamespaceResolver
 
+# Version marker for including loop-body steps in the converge branch index.
+# Executions already running on pre-upgrade history keep the old index shape
+# so their replay matches the recorded workflow commands; new executions
+# index the steps behind a loop's iterate port like their branch.
+CONVERGE_INDEX_LOOP_BODY_PATCH = "converge-branch-index-loop-body-nodes"
+
+
+def _include_loop_bodies_in_converge_index() -> bool:
+    """Return True for new executions and False during pre-patch replay."""
+    if not workflow.in_workflow():
+        return True
+    return workflow.patched(CONVERGE_INDEX_LOOP_BODY_PATCH)
+
 
 class WorkflowConvergeMixin:
     """Mixin encapsulating converge node orchestration logic.
@@ -99,6 +112,32 @@ class WorkflowConvergeMixin:
             queue.extend(graph.get_predecessors(current))
         return ancestors
 
+    @staticmethod
+    def _expand_parallel_section_with_loop_bodies(branch_nodes: set[str], graph: WorkflowGraph) -> set[str]:
+        """Add the steps reachable via a loop node's iterate port to its branch's node set.
+
+        Loop-body steps run inside a branch, but the ancestor-based section
+        walk cannot reach them: the iterate back-edge to the loop is not part
+        of the graph, so they are descendants of the loop rather than
+        ancestors of the converge.  Walk the iterate edges forward, stopping
+        at converge nodes, so a body failure is reconciled by the converge
+        like the failure of any other node on its branch.
+        """
+        expanded = set(branch_nodes)
+        queue: collections.deque[str] = collections.deque()
+        for branch_id in branch_nodes:
+            if graph.get_node(branch_id).type == NodeType.LOOP:
+                queue.extend(succ.id for succ in graph.get_next_activities_by_port(branch_id, "iterate"))
+        while queue:
+            current_id = queue.popleft()
+            if current_id in expanded:
+                continue
+            if graph.get_node(current_id).type == NodeType.CONVERGE:
+                continue
+            expanded.add(current_id)
+            queue.extend(succ.id for succ in graph.get_next_activities(current_id))
+        return expanded
+
     def _build_converge_branch_nodes_index(self, graph: WorkflowGraph) -> None:
         """Build a reverse index mapping parallel-section nodes to their converge nodes.
 
@@ -109,22 +148,28 @@ class WorkflowConvergeMixin:
         is the union minus the intersection.
 
         For single-predecessor converge nodes the direct predecessor is used.
+
+        Loop-body steps count as part of the parallel section (guarded by a
+        version marker so pre-existing executions replay with the old shape).
         """
+        include_loop_bodies = _include_loop_bodies_in_converge_index()
         for node in graph.get_all_nodes():
             if node.type != NodeType.CONVERGE:
                 continue
             direct_preds = graph.get_predecessors(node.id)
+            parallel_section: set[str]
             if len(direct_preds) <= 1:
-                for pred_id in direct_preds:
-                    self._converge_branch_nodes.setdefault(pred_id, set()).add(node.id)
-                continue
-            ancestor_sets = [self._collect_ancestors(pid, graph) for pid in direct_preds]
-            common = ancestor_sets[0].copy()
-            for s in ancestor_sets[1:]:
-                common &= s
-            parallel_section: set[str] = set()
-            for s in ancestor_sets:
-                parallel_section |= s - common
+                parallel_section = set(direct_preds)
+            else:
+                ancestor_sets = [self._collect_ancestors(pid, graph) for pid in direct_preds]
+                common = ancestor_sets[0].copy()
+                for s in ancestor_sets[1:]:
+                    common &= s
+                parallel_section = set()
+                for s in ancestor_sets:
+                    parallel_section |= s - common
+            if include_loop_bodies:
+                parallel_section = self._expand_parallel_section_with_loop_bodies(parallel_section, graph)
             for pred_id in parallel_section:
                 self._converge_branch_nodes.setdefault(pred_id, set()).add(node.id)
 
