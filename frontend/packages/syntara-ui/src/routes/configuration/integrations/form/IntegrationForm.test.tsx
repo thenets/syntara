@@ -697,6 +697,23 @@ describe('IntegrationForm', () => {
     expect(results).toHaveNoViolations()
   })
 
+  it('does not expose the wizard footer as a contentinfo landmark inside the page main region', async () => {
+    // The app shell renders routes inside a div with role="main"; the wizard's
+    // step action buttons are not page footer content and must not surface a
+    // nested contentinfo landmark there.
+    const { container } = render(
+      <div role="main">
+        <IntegrationForm />
+      </div>,
+      { wrapper }
+    )
+
+    expect(screen.queryByRole('contentinfo')).not.toBeInTheDocument()
+
+    const results = await axe(container)
+    expect(results).toHaveNoViolations()
+  })
+
   describe('LLM Provider wizard flow', () => {
     async function selectLLMProvider(user: ReturnType<typeof userEvent.setup>) {
       const typeToggle = screen.getByText('MCP Server')

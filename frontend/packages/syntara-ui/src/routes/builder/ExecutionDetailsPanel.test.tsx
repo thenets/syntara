@@ -293,6 +293,47 @@ describe('ExecutionDetailsPanel', () => {
     })
   })
 
+  describe('failed run overview', () => {
+    afterEach(() => {
+      vi.mocked(executionsClient.useQuery).mockReturnValue({
+        ...EXECUTION,
+        refetch: vi.fn(),
+      })
+    })
+
+    function renderFailedPanel() {
+      vi.mocked(executionsClient.useQuery).mockReturnValue({
+        ...EXECUTION,
+        data: { ...EXECUTION.data, status: 'failed', error_details: 'SMTP server unavailable' },
+      })
+      return renderPanel(WORKFLOW_DEF)
+    }
+
+    it('renders the failure alert with the error summary on the overview', () => {
+      renderFailedPanel()
+
+      expect(screen.getByText('Execution failed')).toBeInTheDocument()
+      expect(screen.getByText('SMTP server unavailable')).toBeInTheDocument()
+    })
+
+    it('announces the failure alert title at the heading level following the panel title', () => {
+      renderFailedPanel()
+
+      expect(screen.getByRole('heading', { level: 2, name: 'Run details' })).toBeInTheDocument()
+      expect(screen.getByRole('heading', { level: 3, name: /execution failed/i })).toBeInTheDocument()
+      expect(screen.queryByRole('heading', { level: 4, name: /execution failed/i })).not.toBeInTheDocument()
+    })
+
+    it('has no accessibility violations with the failure alert', async () => {
+      const { container } = renderFailedPanel()
+
+      // Exclude aria-valid-attr-value: PF6 Tabs renders aria-controls pointing to
+      // tab panels that are not in the DOM (only the active panel is rendered).
+      const results = await axe(container, { rules: { 'aria-valid-attr-value': { enabled: false } } })
+      expect(results).toHaveNoViolations()
+    })
+  })
+
   describe('accessibility', () => {
     it('has no accessibility violations', async () => {
       const { container } = renderPanel(WORKFLOW_DEF)
