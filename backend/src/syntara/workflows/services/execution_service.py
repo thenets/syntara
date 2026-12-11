@@ -17,6 +17,7 @@ from sqlalchemy.sql import Select
 from sqlmodel import and_, col, func, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 from sqlmodel.sql._expression_select_cls import SelectOfScalar
+from temporalio.client import WorkflowExecutionStatus
 from temporalio.exceptions import ApplicationError
 
 from syntara.audit.dispatcher import AuditEventDispatcher
@@ -77,6 +78,15 @@ if TYPE_CHECKING:
 logger = structlog.stdlib.get_logger(__name__)
 
 MAX_CALLBACK_ERROR_MSG_LENGTH = 500
+
+# Terminal Temporal run statuses that make a cancel request impossible,
+# mapped to the execution status value each one corresponds to.
+_TEMPORAL_TERMINAL_RUN_STATUSES: dict[WorkflowExecutionStatus, str] = {
+    WorkflowExecutionStatus.COMPLETED: ExecutionStatus.COMPLETED.value,
+    WorkflowExecutionStatus.FAILED: ExecutionStatus.FAILED.value,
+    WorkflowExecutionStatus.CANCELED: ExecutionStatus.CANCELLED.value,
+    WorkflowExecutionStatus.TERMINATED: ExecutionStatus.CANCELLED.value,
+}
 
 
 async def count_active_executions(session: "AsyncSession") -> int:
@@ -1108,7 +1118,9 @@ class ExecutionService(UserReferenceResolverMixin, BaseService):
         """Cancel a running workflow execution.
 
         Requests Temporal to cancel the workflow. The actual status update
-        to CANCELLED happens asynchronously via activity_sync_service.
+        to CANCELLED happens asynchronously via activity_sync_service. The
+        live Temporal run state is checked first so a run that already
+        finished is refused even when the row still reads running.
 
         Args:
             execution_id: Execution ID to cancel
@@ -1138,6 +1150,21 @@ class ExecutionService(UserReferenceResolverMixin, BaseService):
         if self.temporal_service is None:
             operation = "workflow cancellation"
             raise TemporalUnavailableError(operation)
+
+        # The row is updated asynchronously once the run finishes, so a
+        # finished run can still read as running here. Ask Temporal for the
+        # live run state so the request is refused instead of reporting a
+        # cancellation that never took place.
+        run_status = await self.temporal_service.get_workflow_run_status(
+            temporal_workflow_id=execution.temporal_workflow_id,
+        )
+        if run_status is not None and run_status in _TEMPORAL_TERMINAL_RUN_STATUSES:
+            terminal_status = _TEMPORAL_TERMINAL_RUN_STATUSES[run_status]
+            raise ExecutionInTerminalStateError(
+                execution_id=execution_id,
+                status=terminal_status,
+                operation="cancel",
+            )
 
         logger.info(
             "Requesting workflow cancellation",

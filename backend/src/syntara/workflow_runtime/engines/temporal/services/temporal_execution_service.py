@@ -9,7 +9,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import structlog
-from temporalio.client import Client
+from temporalio.client import Client, WorkflowExecutionStatus
 from temporalio.service import RPCError
 
 from syntara.core.config.base import TEMPORAL_DEFAULT_BACKGROUND_TASK_QUEUE, get_settings
@@ -242,6 +242,40 @@ class TemporalExecutionService:
                 )
                 return
             logger.exception("Failed to cancel workflow", temporal_workflow_id=temporal_workflow_id)
+            raise
+
+    async def get_workflow_run_status(
+        self,
+        temporal_workflow_id: str,
+    ) -> WorkflowExecutionStatus | None:
+        """Return the current status of a workflow run.
+
+        Args:
+            temporal_workflow_id: Temporal workflow ID
+
+        Returns:
+            The run status, or None when the run has no recorded status
+            yet or Temporal has no record of the run.
+
+        Raises:
+            Exception: If the describe call fails
+
+        """
+        try:
+            handle = self.temporal_client.get_workflow_handle(temporal_workflow_id)
+
+            description = await handle.describe()
+
+            return description.status
+
+        except RPCError as e:
+            if _is_async_activity_already_closed(e):
+                logger.info(
+                    "Workflow not found, no run status available",
+                    temporal_workflow_id=temporal_workflow_id,
+                )
+                return None
+            logger.exception("Failed to describe workflow", temporal_workflow_id=temporal_workflow_id)
             raise
 
     async def complete_async_activity(
