@@ -4,6 +4,7 @@ This service encapsulates execution-related business logic, separating it from
 HTTP/API concerns in the FastAPI endpoints.
 """
 
+import math
 from collections.abc import Iterable
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -100,6 +101,47 @@ async def count_active_executions(session: "AsyncSession") -> int:
         )
     )
     return active_count or 0
+
+
+def _reject_unstorable_numbers(value: object) -> None:
+    """Raise TriggerValidationError when a nested value is NaN or Infinity.
+
+    JSON has no representation for these floats, so an execution input
+    containing them cannot be persisted.
+
+    Raises:
+        TriggerValidationError: If value is NaN or Infinity.
+
+    """
+    if isinstance(value, float):
+        if math.isnan(value) or math.isinf(value):
+            msg = "Trigger input contains a NaN or Infinity value, which JSON cannot store"
+            raise TriggerValidationError(msg)
+    elif isinstance(value, dict):
+        for item in value.values():
+            _reject_unstorable_numbers(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _reject_unstorable_numbers(item)
+
+
+def _validate_create_execution_input(input_data: object) -> None:
+    """Ensure trigger input has the shape the execution record requires.
+
+    The execution record stores its input as a JSON object, so a payload that
+    is not a dict, or holds values JSON cannot represent, fails when the row is
+    built. That happens after the Temporal run has already started, so
+    rejecting such input up front keeps an untrackable run from existing.
+
+    Raises:
+        TriggerValidationError: If input_data is not a JSON object or holds
+            NaN/Infinity values.
+
+    """
+    if not isinstance(input_data, dict):
+        msg = f"Trigger input must be a JSON object, got {type(input_data).__name__}"
+        raise TriggerValidationError(msg)
+    _reject_unstorable_numbers(input_data)
 
 
 class ExecutionsEnrichQueryMixin(EnrichQueryMixin):
@@ -321,10 +363,15 @@ class ExecutionService(UserReferenceResolverMixin, BaseService):
         Raises:
             WorkflowNotFoundError: If workflow not found
             WorkflowNotPublishedError: If use_published=True and no published version
+            TriggerValidationError: If input_data is not a JSON object or holds unstorable values
             Exception: If Temporal workflow start fails
 
         """
         logger.info("Creating execution for workflow by user", workflow_id=workflow_id, user_id=self.user.id)
+
+        # Validate before any side effects: a payload that cannot be persisted
+        # as the execution's input must never reach the Temporal start.
+        _validate_create_execution_input(input_data)
 
         recorder = get_metrics_recorder()
         component = ComponentLabel.EXECUTION_SERVICE
@@ -391,7 +438,8 @@ class ExecutionService(UserReferenceResolverMixin, BaseService):
 
         Shared by create_execution, retry_execution, and retry_from_failure to
         avoid duplication. Starts Temporal first, then creates the DB record.
-        On DB commit failure, attempts to cancel the orphaned Temporal workflow.
+        If building or persisting that record fails, attempts to cancel the
+        orphaned Temporal workflow.
         """
         # Enforce application-level concurrency cap before touching Temporal.
         # Uses a DB count of non-terminal executions — accurate across API server
@@ -476,29 +524,28 @@ class ExecutionService(UserReferenceResolverMixin, BaseService):
         if eligible_point_ids is not None:
             execution_metadata = {"eligible_point_ids": eligible_point_ids}
 
-        execution = Execution(
-            id=execution_id,
-            workflow_id=workflow.id,
-            workflow_version_id=workflow_version.id,
-            project_id=workflow.project_id,
-            temporal_workflow_id=temporal_workflow_id,
-            status=ExecutionStatus.PENDING,
-            input_data=input_data,
-            trigger_node_id=trigger_node_id,
-            retried_from_execution_id=retried_from_execution_id,
-            execution_metadata=execution_metadata,
-            trigger_type=trigger_node.get("type"),
-            interface=interface_context_var.get(),
-            created_by=self.user.id,
-            updated_by=self.user.id,
-        )
-
-        self.session.add(execution)
         try:
+            execution = Execution(
+                id=execution_id,
+                workflow_id=workflow.id,
+                workflow_version_id=workflow_version.id,
+                project_id=workflow.project_id,
+                temporal_workflow_id=temporal_workflow_id,
+                status=ExecutionStatus.PENDING,
+                input_data=input_data,
+                trigger_node_id=trigger_node_id,
+                retried_from_execution_id=retried_from_execution_id,
+                execution_metadata=execution_metadata,
+                trigger_type=trigger_node.get("type"),
+                interface=interface_context_var.get(),
+                created_by=self.user.id,
+                updated_by=self.user.id,
+            )
+            self.session.add(execution)
             await self.session.commit()
         except Exception as exc:
             self._emit_lifecycle_event(
-                execution_id=execution.id,
+                execution_id=execution_id,
                 workflow_id=workflow.id,
                 workflow_name=workflow.name,
                 action=ExecutionAction.STARTED,
@@ -509,13 +556,13 @@ class ExecutionService(UserReferenceResolverMixin, BaseService):
                 try:
                     await self.temporal_service.cancel_workflow(temporal_workflow_id=temporal_workflow_id)
                     logger.warning(
-                        "Cancelled orphaned Temporal workflow after DB commit failure",
+                        "Cancelled orphaned Temporal workflow after execution record persistence failure",
                         temporal_workflow_id=temporal_workflow_id,
                         execution_id=str(execution_id),
                     )
                 except Exception:
                     logger.exception(
-                        "Failed to cancel orphaned Temporal workflow after DB commit failure",
+                        "Failed to cancel orphaned Temporal workflow after execution record persistence failure",
                         temporal_workflow_id=temporal_workflow_id,
                         execution_id=str(execution_id),
                     )

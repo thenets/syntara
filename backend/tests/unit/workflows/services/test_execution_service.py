@@ -4,7 +4,7 @@ These tests verify the business logic layer for execution management.
 """
 
 from datetime import UTC, datetime
-from typing import Any, ClassVar
+from typing import Any, ClassVar, cast
 from unittest.mock import AsyncMock, Mock, patch
 from uuid import UUID, uuid4
 
@@ -47,6 +47,60 @@ def _exec_results(*results: object, users: object = ()) -> object:
         return queue.pop(0) if queue else []
 
     return _next
+
+
+def _make_create_execution_setup() -> tuple[Mock, Mock, Mock, ExecutionService, UUID]:
+    """Build a mocked session/temporal/user stack for create_execution tests.
+
+    Returns:
+        Tuple of (session, temporal service, user, ExecutionService, workflow_id).
+
+    """
+    mock_session = Mock(spec=AsyncSession)
+    mock_temporal = Mock()
+
+    user_id = uuid4()
+    workflow_id = uuid4()
+
+    workflow = Mock(spec=Workflow)
+    workflow.id = workflow_id
+    workflow.name = "test-workflow"
+    workflow.is_enabled = True
+    workflow.is_builtin = False
+    workflow.project_id = uuid4()
+
+    workflow_version = Mock(spec=WorkflowVersion)
+    workflow_version.id = uuid4()
+    workflow_version.version = 1
+    workflow_version.schema_version = "2.1.0"
+    workflow_version.workflow_definition = {
+        "schema_version": "2.1.0",
+        "triggers": [{"id": "trigger_1", "type": NodeType.WEBHOOK_TRIGGER, "parameters": {}}],
+        "nodes": [],
+        "edges": [],
+    }
+
+    mock_result = Mock()
+    mock_result.first = Mock(return_value=(workflow, workflow_version))
+    mock_session.exec = AsyncMock(
+        side_effect=_exec_results(mock_result, users=[(user_id, "user", "creator", None, None, None)])
+    )
+    mock_session.scalar = AsyncMock(return_value=0)
+    mock_session.add = Mock()
+    mock_session.commit = AsyncMock()
+    mock_session.refresh = AsyncMock()
+
+    temporal_result = Mock()
+    temporal_result.execution_id = str(uuid4())
+    temporal_result.temporal_workflow_id = f"exec-{uuid4()}"
+    temporal_result.temporal_run_id = f"run-{uuid4()}"
+    mock_temporal.start_workflow = AsyncMock(return_value=temporal_result)
+    mock_temporal.cancel_workflow = AsyncMock()
+
+    mock_user = Mock(spec=User)
+    mock_user.id = user_id
+    service = ExecutionService(session=mock_session, user=mock_user, temporal_service=mock_temporal)
+    return mock_session, mock_temporal, mock_user, service, workflow_id
 
 
 class TestExecutionServiceBase:
@@ -750,6 +804,73 @@ class TestCreateExecution:
 
         # Verify it propagates to the returned ExecutionRead
         assert result.interface == "api"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "bad_input",
+        [None, [1, 2], "text", 3.5, float("nan")],
+        ids=["null", "array", "string", "number", "nan"],
+    )
+    async def test_create_execution_rejects_non_object_input_before_temporal_start(self, bad_input: object) -> None:
+        """A payload that is not a JSON object is rejected before any run is started.
+
+        Untracked runs happen when a payload that cannot be persisted as the
+        execution's input reaches the Temporal start; rejecting it first keeps
+        the run from existing without a database record.
+        """
+        mock_session, mock_temporal, _mock_user, service, workflow_id = _make_create_execution_setup()
+
+        with pytest.raises(TriggerValidationError, match="must be a JSON object"):
+            await service.create_execution(
+                workflow_id=workflow_id,
+                input_data=cast("dict[str, Any]", bad_input),
+                trigger_node_id="trigger_1",
+            )
+
+        mock_temporal.start_workflow.assert_not_awaited()
+        mock_session.add.assert_not_called()
+        mock_session.commit.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_create_execution_rejects_input_with_nan_or_infinity_before_temporal_start(self) -> None:
+        """NaN or Infinity anywhere in the payload is rejected before any run is started."""
+        mock_session, mock_temporal, _mock_user, service, workflow_id = _make_create_execution_setup()
+        bad_input: dict[str, Any] = {"value": float("nan"), "nested": {"limit": float("inf")}}
+
+        with pytest.raises(TriggerValidationError, match="NaN or Infinity"):
+            await service.create_execution(
+                workflow_id=workflow_id,
+                input_data=bad_input,
+                trigger_node_id="trigger_1",
+            )
+
+        mock_temporal.start_workflow.assert_not_awaited()
+        mock_session.add.assert_not_called()
+        mock_session.commit.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_create_execution_cancels_temporal_when_row_persistence_fails(self) -> None:
+        """A failure while queuing the execution row cancels the already started run.
+
+        The guard has to span the whole window after the run begins: any
+        error raised while assembling or queueing the row must cancel it,
+        not just commit errors.
+        """
+        mock_session, mock_temporal, _mock_user, service, workflow_id = _make_create_execution_setup()
+        mock_session.add = Mock(side_effect=RuntimeError("row persistence failed"))
+        temporal_result = mock_temporal.start_workflow.return_value
+
+        with pytest.raises(RuntimeError, match="row persistence failed"):
+            await service.create_execution(
+                workflow_id=workflow_id,
+                input_data={"key": "value"},
+                trigger_node_id="trigger_1",
+            )
+
+        mock_temporal.start_workflow.assert_awaited_once()
+        mock_temporal.cancel_workflow.assert_awaited_once_with(
+            temporal_workflow_id=temporal_result.temporal_workflow_id
+        )
 
 
 class TestConcurrencyCheck:
