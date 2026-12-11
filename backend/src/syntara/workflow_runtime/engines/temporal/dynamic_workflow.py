@@ -1739,9 +1739,19 @@ class OrchestratorWorkflow(WorkflowRetryMixin, WorkflowConvergeMixin, WorkflowAp
             if resolved_failure is not None:
                 raise ApplicationError(resolved_failure, type="RetryConvergeGateFailure", non_retryable=True)
 
+        # The activity derives completed_count and completed_branch_node_ids from
+        # these keys, so only predecessors the firing rule counts as completed may
+        # appear here: a failed branch (unless it continued on failure, in which
+        # case its payload still feeds the aggregation) or a loop that routed back
+        # to iterate is in flight, not completed.
         predecessor_results = {}
         for pred_id in predecessor_ids:
-            if pred_id not in self.skipped_nodes and self.resolver.has_namespace(pred_id):
+            if (
+                pred_id not in self.skipped_nodes
+                and (pred_id not in self.failed_nodes or pred_id in self._cof_failed_nodes)
+                and self.resolver.has_namespace(pred_id)
+                and not self._is_loop_still_iterating(pred_id)
+            ):
                 predecessor_results[pred_id] = self.resolver.get_namespace(pred_id)
 
         # total_branches is injected at runtime (not part of the user-facing parameter schema)
