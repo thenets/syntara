@@ -653,16 +653,7 @@ paths:
       tags:
         - Projects
       parameters:
-        - name: project_id
-          in: path
-          required: true
-          schema:
-            anyOf:
-              - format: uuid
-                type: string
-              - type: 'null'
-            title: Project Id
-          description: Project UUID
+        - $ref: "#/components/parameters/projectIdParam"
         - $ref: "../base/shared-resources.openapi.yaml#/components/parameters/limitParam"
         - $ref: "../base/shared-resources.openapi.yaml#/components/parameters/cursorParam"
         - $ref: "../base/shared-resources.openapi.yaml#/components/parameters/sortParam"
@@ -953,16 +944,7 @@ paths:
       tags:
         - Projects
       parameters:
-        - name: project_id
-          in: path
-          required: true
-          schema:
-            anyOf:
-              - format: uuid
-                type: string
-              - type: 'null'
-            title: Project Id
-          description: Project UUID
+        - $ref: "#/components/parameters/projectIdParam"
         - $ref: "../base/shared-resources.openapi.yaml#/components/parameters/limitParam"
         - $ref: "../base/shared-resources.openapi.yaml#/components/parameters/cursorParam"
         - $ref: "../base/shared-resources.openapi.yaml#/components/parameters/sortParam"
