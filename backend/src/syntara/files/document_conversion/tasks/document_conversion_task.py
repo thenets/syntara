@@ -19,13 +19,12 @@ import structlog
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from syntara.core.database.session import get_db
-from syntara.files.file_manager import FileManager, get_file_manager
-from syntara.files.models import FileMetadata
 from syntara.files.document_conversion.services.document_conversion_service import (
     DocumentConversionService,
 )
 from syntara.files.document_conversion.services.types import ConversionState
-from syntara.files.models import FileStatus
+from syntara.files.file_manager import FileManager, get_file_manager
+from syntara.files.models import FileMetadata, FileStatus
 
 logger = structlog.stdlib.get_logger(__name__)
 
@@ -105,35 +104,54 @@ class DocumentConversionTask:
                     )
                     return ConversionState.SKIPPED
 
-                # Create a status updater that uses FileManager
-                async def status_updater(updated_metadata: FileMetadata) -> None:
-                    # This is called by DocumentConversionService to update status
-                    # We use FileManager.update_file_status() for encapsulation
-                    async with self.get_async_session_context() as update_session:
-                        await self.file_manager.update_file_status(
-                            file_id=file_id,
-                            status=updated_metadata.status,
-                            session=update_session,
-                            converted_content_path=updated_metadata.converted_content_path,
-                            conversion_error=updated_metadata.conversion_error,
-                        )
+            # Atomically claim the file by flipping PENDING_CONVERSION to
+            # CONVERTING. The claim re-reads the file under a row lock on
+            # the session it runs on, so it uses a dedicated session: the
+            # copy loaded above must keep the pre-claim status that the
+            # conversion service validates. When two conversion attempts
+            # of the same file overlap, only the one that claimed it
+            # proceeds, so the loser can never overwrite the winner's
+            # terminal status.
+            async with self.get_async_session_context() as claim_session:
+                claimed = await self.file_manager.claim_file_for_conversion(file_id, claim_session)
 
-                # Perform conversion using the service
+            if not claimed:
                 logger.info(
-                    "Converting file",
+                    "Skipping file not pending conversion",
                     file_id=file_id,
-                    filename=file_metadata.filename,
-                    mime_type=file_metadata.mime_type,
+                    status=file_metadata.status.value,
                 )
+                return ConversionState.SKIPPED
 
-                result = await self.service.convert_file(file_metadata, status_updater=status_updater)
+            # Create a status updater that uses FileManager
+            async def status_updater(updated_metadata: FileMetadata) -> None:
+                # This is called by DocumentConversionService to update status
+                # We use FileManager.update_file_status() for encapsulation
+                async with self.get_async_session_context() as update_session:
+                    await self.file_manager.update_file_status(
+                        file_id=file_id,
+                        status=updated_metadata.status,
+                        session=update_session,
+                        converted_content_path=updated_metadata.converted_content_path,
+                        conversion_error=updated_metadata.conversion_error,
+                    )
 
-                logger.info(
-                    "Document conversion completed",
-                    file_id=file_id,
-                    result=result.name,
-                )
-                return result
+            # Perform conversion using the service
+            logger.info(
+                "Converting file",
+                file_id=file_id,
+                filename=file_metadata.filename,
+                mime_type=file_metadata.mime_type,
+            )
+
+            result = await self.service.convert_file(file_metadata, status_updater=status_updater)
+
+            logger.info(
+                "Document conversion completed",
+                file_id=file_id,
+                result=result.name,
+            )
+            return result
 
         except Exception:
             logger.exception("Error during document conversion", file_id=file_id)
