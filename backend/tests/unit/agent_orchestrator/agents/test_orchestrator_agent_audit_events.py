@@ -130,8 +130,8 @@ class TestOrchestratorAgentExecutionEvents:
     async def test_execute_emits_failed_event_on_exception(self) -> None:
         """Failed execution emits STARTED and FAILED AgentExecutionEvents.
 
-        Note: Context integration errors are handled gracefully (fallback to original prompt),
-        but other exceptions during routing still cause agent failure.
+        Note: Context integration failures other than timeouts fall back to the
+        original prompt, but other exceptions during routing cause agent failure.
         """
         session_id = "sess-456"
         invocation_id = uuid4()
@@ -174,7 +174,11 @@ class TestOrchestratorAgentExecutionEvents:
 
 
 class TestOrchestratorAgentContextIntegrationEvents:
-    """Tests for ContextIntegrationEvent dispatch during _integrate_context()."""
+    """Tests for ContextIntegrationEvent dispatch during _integrate_context().
+
+    On timeout the event is still emitted but the integration now surfaces
+    the error instead of silently falling back.
+    """
 
     def setup_method(self) -> None:
         """Register audit event handlers for context integration tests."""
@@ -254,14 +258,17 @@ class TestOrchestratorAgentContextIntegrationEvents:
         mock_settings = MagicMock()
         mock_settings.get_int = AsyncMock(return_value=0.01)  # Very short timeout
 
+        from syntara.agent_orchestrator.exceptions import ContextIntegrationError
+
         with (
             patch(
                 "syntara.agent_orchestrator.agents.orchestrator_agent.get_runtime_settings", return_value=mock_settings
             ),
             patch("syntara.audit.emitter._do_emit_audit_event") as mock_do_emit,
+            pytest.raises(ContextIntegrationError),
         ):
             agent = OrchestratorAgent(context_manager_planner=mock_context_manager)
-            result = await agent._integrate_context(state)
+            await agent._integrate_context(state)  # raises: timeouts surface the error
 
         events: list[AuditEvent] = [call.args[0] for call in mock_do_emit.call_args_list]
         context_events = [e for e in events if e.event_action == "context_integration"]
@@ -270,9 +277,6 @@ class TestOrchestratorAgentContextIntegrationEvents:
         assert context_events[0].structured_data.status == "timeout"  # type: ignore[attr-defined]
         assert context_events[0].structured_data.error_type is None
         assert context_events[0].structured_data.error_message is None
-
-        # Verify graceful fallback - context_package is None
-        assert result["context_package"] is None
 
     @pytest.mark.asyncio
     async def test_integrate_context_emits_fallback_event(self) -> None:

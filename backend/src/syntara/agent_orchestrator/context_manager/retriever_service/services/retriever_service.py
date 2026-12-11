@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from collections import deque
 from typing import TYPE_CHECKING, Any
 
 import structlog
@@ -43,6 +44,17 @@ from syntara.core.constants import RetrieverServiceDefaults
 from syntara.core.database.session import get_db
 
 logger = structlog.stdlib.get_logger(__name__)
+
+
+class _StreamDone:
+    """Sentinel marking that a retriever stream has been fully consumed."""
+
+
+_STREAM_DONE = _StreamDone()
+
+# Message type flowing through the merge queue: a scored document, the
+# sentinel marking a finished stream, or the exception a stream raised.
+type _MergeQueueItem = RelevantDocument | _StreamDone | Exception
 
 
 class RetrieverService:
@@ -321,9 +333,14 @@ class RetrieverService:
         *,
         llm_credential_config: LLMCredentialConfig | None = None,
     ) -> AsyncGenerator[RelevantDocument, None]:
-        """Merge documents from all retriever streams."""
+        """Merge documents from all retriever streams, draining them concurrently.
+
+        Each retriever stream is drained by its own producer task feeding a
+        shared queue, so a slow retriever cannot hold up the others. Documents
+        are yielded as they arrive from any backend.
+        """
         # Create streams for all retrievers
-        retriever_streams = [
+        retriever_streams: list[AsyncGenerator[RelevantDocument, None]] = [
             self._process_retriever_stream(
                 name,
                 invocation_context,
@@ -335,18 +352,40 @@ class RetrieverService:
             )
             for name in retriever_names
         ]
+        queue: asyncio.Queue[_MergeQueueItem] = asyncio.Queue()
+
+        async def produce(stream: AsyncGenerator[RelevantDocument, None]) -> None:
+            """Drain one retriever stream into the shared queue."""
+            try:
+                async for document in stream:
+                    await queue.put(document)
+                await queue.put(_STREAM_DONE)
+            except Exception as e:  # noqa: BLE001
+                # Funnel a failed stream to the merge consumer via the queue.
+                await queue.put(e)
+
+        producers = [asyncio.create_task(produce(stream)) for stream in retriever_streams]
 
         # Merge all streams and yield documents as they become available
         try:
-            for stream in retriever_streams:
-                async for document in stream:
-                    yield document
-        except DocumentRetrievalError:
-            raise
-        except Exception as e:
-            logger.exception("Error in stream merging")
-            user_friendly_error = self._ensure_user_friendly_error(e)
-            raise user_friendly_error from e
+            outstanding = len(producers)
+            while outstanding:
+                item = await queue.get()
+                if isinstance(item, _StreamDone):
+                    outstanding -= 1
+                elif isinstance(item, Exception):
+                    if isinstance(item, DocumentRetrievalError):
+                        raise item
+                    logger.error("Error in stream merging", exc_info=item)
+                    user_friendly_error = self._ensure_user_friendly_error(item)
+                    raise user_friendly_error from item
+                else:
+                    yield item
+        finally:
+            # Cancel any producers still running if the consumer stops early
+            # or a stream failed.
+            for producer in producers:
+                producer.cancel()
 
     async def _process_retriever_stream(
         self,
@@ -359,26 +398,28 @@ class RetrieverService:
         *,
         llm_credential_config: LLMCredentialConfig | None = None,
     ) -> AsyncGenerator[RelevantDocument, None]:
-        """Process documents from a single retriever with parallel scoring."""
+        """Process documents from a single retriever with parallel scoring.
+
+        Scoring each document is scheduled as its own asyncio task, so several
+        relevancy checks of one retriever overlap in time (globally bounded by
+        the shared semaphore). Documents are still yielded in retrieval order
+        as their scores complete.
+        """
         try:
             retriever = self.retriever_registry.get_retriever(retriever_name)
             logger.debug("Starting document stream", retriever_name=retriever_name)
 
-            document_count = 0
-            async for document in retriever.retrieve_documents(invocation_context):
-                document_count += 1
-
-                # Apply relevancy checking with fallback and semaphore limiting
+            async def _score(document: RelevantDocument) -> RelevantDocument:
+                """Score one document, falling back to the default score on failure."""
                 try:
                     async with semaphore:
-                        scored_document = await self._score_document_with_fallback(
+                        return await self._score_document_with_fallback(
                             document,
                             prompt,
                             primary_result,
                             fallback_result,
                             llm_credential_config=llm_credential_config,
                         )
-                    yield scored_document
                 except Exception as e:
                     logger.exception(
                         "Failed to score document",
@@ -388,7 +429,26 @@ class RetrieverService:
                     # Use default score and continue
                     document.relevancy_score = RetrieverServiceDefaults.DEFAULT_RELEVANCY_SCORE
                     document.retrieval_metadata.update({"relevancy_checker_error": str(e)})
-                    yield document
+                    return document
+
+            document_count = 0
+            pending: deque[asyncio.Task[RelevantDocument]] = deque()
+            try:
+                async for document in retriever.retrieve_documents(invocation_context):
+                    document_count += 1
+                    pending.append(asyncio.create_task(_score(document)))
+
+                    # Keep at most one batch of scoring tasks in flight so the
+                    # retriever is not drained eagerly into memory.
+                    while len(pending) >= RetrieverServiceDefaults.CONCURRENT_RELEVANCY_CHECK_LIMIT:
+                        yield await pending.popleft()
+
+                while pending:
+                    yield await pending.popleft()
+            finally:
+                # Cancel in-flight scoring tasks when the stream stops early.
+                for task in pending:
+                    task.cancel()
 
             logger.debug("Completed stream", retriever_name=retriever_name, processed_documents=document_count)
 

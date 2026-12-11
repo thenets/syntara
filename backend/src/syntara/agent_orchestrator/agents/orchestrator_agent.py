@@ -142,6 +142,12 @@ class OrchestratorAgent:
         Returns:
             State with enhanced prompt and context package
 
+        Raises:
+            ContextIntegrationError: If retrieval and assembly exceed the
+                configured wall-clock limit; the request is cancelled and the
+                error is surfaced to the caller instead of silently running
+                without context.
+
         """
         start = time.perf_counter()
 
@@ -231,18 +237,16 @@ class OrchestratorAgent:
                 )
             )
 
-            # Wrap the underlying exception in our custom exception type
+            # Wrap the underlying exception and abort the run: when context
+            # assembly runs out of time, failing the invocation is the
+            # documented outcome, not quietly answering without context.
             context_error = ContextIntegrationError(f"Context integration failed: {e}", str(invocation_id))
             logger.warning(
-                "Context integration failed for invocation. Proceeding with original prompt.",
+                "Context integration timed out for invocation. Failing invocation.",
                 invocation_id=invocation_id,
                 error=str(context_error),
             )
-
-            # Graceful fallback: use original prompt without context
-            fallback_state = copy.deepcopy(state)
-            fallback_state["context_package"] = None
-            return fallback_state
+            raise context_error from e
 
         except (ConnectionError, ValueError, KeyError, AttributeError, RuntimeError) as e:
             context_error = ContextIntegrationError(f"Context integration failed: {e}", str(invocation_id))
