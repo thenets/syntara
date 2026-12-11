@@ -3,12 +3,13 @@
 Tests cover:
 - Condition routing (true/false branches)
 - Skip propagation (non-taken branch nodes marked skipped)
+- Skip marks made inside a loop body are scoped to a single iteration
 """
 
 import asyncio
 from collections.abc import Generator
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -325,3 +326,100 @@ class TestStringConditionEvaluation:
         assert "false_branch" in pending
         assert "true_branch" not in pending
         assert "true_branch" in wf.skipped_nodes
+
+
+def _build_loop_with_condition_graph() -> WorkflowGraph:
+    """Build: trigger -> loop + outside; loop -iterate-> cond; cond -true-> odd, -false-> even; loop -complete-> after.
+
+    Loop feedback edges (odd/even back to the loop) carry to_port="iterate" and
+    are stripped when a graph is built from a definition, so they are absent
+    here exactly as the engine sees them.
+    """
+    backend = InMemoryGraphBackend()
+    backend.add_node("trigger", {"id": "trigger", "type": "manual_trigger", "parameters": {}})
+    backend.add_node("outside", {"id": "outside", "type": "script_python", "parameters": {}})
+    backend.add_node("loop", {"id": "loop", "type": "loop", "parameters": {"type": "for_each", "items": [1, 2, 1]}})
+    backend.add_node("cond", {"id": "cond", "type": "condition", "parameters": {"expr": "true"}})
+    backend.add_node("odd", {"id": "odd", "type": "script_python", "parameters": {}})
+    backend.add_node("even", {"id": "even", "type": "script_python", "parameters": {}})
+    backend.add_node("after", {"id": "after", "type": "script_python", "parameters": {}})
+    backend.add_edge("trigger", "loop", None)
+    backend.add_edge("trigger", "outside", None)
+    backend.add_edge("loop", "cond", {"from_port": "iterate"})
+    backend.add_edge("loop", "after", {"from_port": "complete"})
+    backend.add_edge("cond", "odd", {"from_port": "true"})
+    backend.add_edge("cond", "even", {"from_port": "false"})
+    return WorkflowGraph(backend)
+
+
+class TestConditionSkipsInsideLoops:
+    """Branch-skip marks made inside a loop body apply to a single iteration.
+
+    A condition in the loop body marks its non-taken branch skipped. The next
+    iteration may route the other way, so an earlier iteration's marks must not
+    suppress the branch that should now run.
+    """
+
+    @staticmethod
+    async def _complete(
+        wf: OrchestratorWorkflow,
+        graph: WorkflowGraph,
+        pending: dict[str, asyncio.Task[Any]],
+        node_id: str,
+        output: dict[str, Any],
+        control: dict[str, Any] | None = None,
+    ) -> None:
+        """Complete a node through the scheduler, bypassing its mocked execution."""
+        task = pending.pop(node_id, None)
+        if task is not None:
+            task.cancel()
+        if control is not None:
+            wf.node_control_data[node_id] = control
+        wf.resolver.set_namespace(node_id, {**output, "status": "completed"})
+        await wf._schedule_successors(node_id, graph, pending)
+
+    @pytest.mark.asyncio
+    async def test_branch_skips_are_scoped_to_one_loop_iteration(self) -> None:
+        items = [1, 2, 1]  # odd items route the true branch, even items the false branch
+        graph = _build_loop_with_condition_graph()
+        wf = _make_workflow()
+        # A mark recorded before the loop starts (for example an execution
+        # scope) must still hold after the loop has run.
+        wf.skipped_nodes.add("outside")
+
+        execute_mock = AsyncMock(return_value={"status": "completed"})
+        with patch.object(wf, "_execute_node", execute_mock):
+            pending: dict[str, asyncio.Task[Any]] = {}
+            await self._complete(wf, graph, pending, "trigger", {})
+            assert "loop" in pending
+
+            for index, item in enumerate(items):
+                await self._complete(
+                    wf,
+                    graph,
+                    pending,
+                    "loop",
+                    {"iterations": index},
+                    control={"next_port": "iterate", "current_index": index, "next_index": index + 1},
+                )
+                taken, not_taken = ("odd", "even") if item % 2 == 1 else ("even", "odd")
+                await self._complete(
+                    wf,
+                    graph,
+                    pending,
+                    "cond",
+                    {"item": item},
+                    control={"next_port": "true" if item % 2 == 1 else "false"},
+                )
+                assert taken in pending, f"iteration {index} (item {item}) must schedule the {taken} branch"
+                assert not_taken in wf.skipped_nodes
+                await self._complete(wf, graph, pending, taken, {"item": item})
+
+            await self._complete(
+                wf, graph, pending, "loop", {"iterations": len(items)}, control={"next_port": "complete"}
+            )
+            assert "after" in pending, "the loop's exit branch must run after the final iteration"
+            await self._complete(wf, graph, pending, "after", {})
+
+        assert "outside" in wf.skipped_nodes
+        assert "after" not in wf.skipped_nodes
