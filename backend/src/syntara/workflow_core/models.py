@@ -1179,6 +1179,84 @@ _CRON_RANGES: list[tuple[str, int, int]] = [
 _CRON_NUMERIC = re.compile(r"(?a:\d+)")
 
 
+# Longest possible length of each month. February allows 29 because the
+# schedule still fires in leap years.
+_MAX_DAYS_PER_MONTH: dict[int, int] = {
+    1: 31,
+    2: 29,
+    3: 31,
+    4: 30,
+    5: 31,
+    6: 30,
+    7: 31,
+    8: 31,
+    9: 30,
+    10: 31,
+    11: 30,
+    12: 31,
+}
+
+
+def _expand_cron_field(field: str, lo: int, hi: int) -> set[int] | None:
+    """Expand a single cron field to the set of numeric values it can select.
+
+    Handles wildcards, ranges, lists, and steps. Returns ``None`` for forms
+    whose expansion is ambiguous or empty (e.g. a zero step, a list with a
+    step, or a reversed range); callers then skip the cross-field check and
+    keep per-field range validation only.
+    """
+    base, has_step, step_text = field.partition("/")
+    step = int(step_text) if step_text else 1
+    if step < 1:
+        return None
+    values: set[int] = set()
+    if base == "*":
+        values.update(range(lo, hi + 1, step))
+        return values
+    parts = base.split(",")
+    if has_step and len(parts) > 1:
+        return None
+    for part in parts:
+        if "-" in part:
+            start_text, end_text = part.split("-")
+            values.update(range(int(start_text), int(end_text) + 1, step))
+        elif has_step:
+            values.update(range(int(part), hi + 1, step))
+        else:
+            values.add(int(part))
+    return values or None
+
+
+def _validate_cron_day_month_feasibility(fields: list[str]) -> None:
+    """Reject day-of-month/month combinations that can never occur together.
+
+    Per-field range validation checks day 1-31 and month 1-12 independently,
+    so a schedule like day 30 in February passed validation yet could never
+    fire. Expanding both restricted fields and requiring at least one
+    (month, day) pair to fit the month's length closes that gap; February
+    counts as 29 days because the schedule fires in leap years. A bare
+    ``*`` expands to the full range, so unrestricted fields pass naturally.
+
+    The check only applies while the day-of-week field is unrestricted
+    (starts with ``*``). Standard cron semantics fire the schedule when
+    EITHER the day-of-month or the day-of-week matches when both fields
+    are restricted, so such a schedule still fires on its day-of-week
+    matches and must not be rejected over its day-of-month.
+    """
+    if len(fields) < len(_CRON_RANGES):
+        return
+    if not fields[4].startswith("*"):
+        return
+    days = _expand_cron_field(fields[2], 1, 31)
+    months = _expand_cron_field(fields[3], 1, 12)
+    if days is None or months is None:
+        return
+    if any(d <= _MAX_DAYS_PER_MONTH[m] for m in months for d in days):
+        return
+    msg = f"Invalid cron expression: day-of-month {min(days)} never occurs in month {max(months)}"
+    raise SafeValueError(msg)
+
+
 def _validate_cron_ranges(expr: str) -> None:
     """Validate that numeric values in each cron field are within allowed ranges."""
     fields = expr.split()
@@ -1188,6 +1266,7 @@ def _validate_cron_ranges(expr: str) -> None:
             if val < lo or val > hi:
                 msg = f"Invalid cron expression: {name} must be {lo}-{hi}, got {val}"
                 raise SafeValueError(msg)
+    _validate_cron_day_month_feasibility(fields)
 
 
 # Lazy-initialised cache of valid IANA timezone names (frozenset for O(1) lookups).
