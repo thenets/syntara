@@ -38,7 +38,7 @@ from .aap_common import (
     resolve_aap_auth,
     resolve_label_ids,
 )
-from .common import HEARTBEAT_PARTIAL_OUTPUT_KEY, HEARTBEAT_STOP_MONITOR, is_retryable_http_status
+from .common import HEARTBEAT_PARTIAL_OUTPUT_KEY, HEARTBEAT_STOP_MONITOR
 from .output_mapping import dump_output
 
 logger = structlog.stdlib.get_logger(__name__)
@@ -271,7 +271,11 @@ def _handle_http_status_error(
         status_code=e.response.status_code,
         launch_body_keys=safe_body_keys,
     )
-    raise AAPJobExecutionError(msg, status=None, retryable=is_retryable_http_status(e.response.status_code)) from e
+    # The launch POST is not idempotent. Even a transient gateway-class status
+    # (429/502/503/504) may mean the request reached AAP and a job was created,
+    # so a Temporal retry could re-issue the POST and start a duplicate job.
+    # Fail non-retryably and surface the ambiguous outcome to the operator.
+    raise AAPJobExecutionError(msg, status=None, retryable=False) from e
 
 
 async def _launch_aap_job(

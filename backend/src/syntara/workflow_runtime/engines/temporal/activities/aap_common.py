@@ -661,9 +661,8 @@ _HTTP_INTERNAL_SERVER_ERROR = 500
 
 # HTTP 500 is treated as transient during polling but NOT during launch.
 # Polling is a read-only GET to check job status — safe to retry.
-# Launch-phase 500s use DEFAULT_RETRYABLE_ERROR_CODES (which excludes 500)
-# because a 500 during POST .../launch/ may indicate a real server-side
-# rejection that won't self-resolve.
+# Launch-phase HTTP errors are never classified as retryable: the launch POST
+# is not idempotent, so a retry could re-issue it and start a duplicate job.
 _TRANSIENT_POLL_STATUS_CODES = DEFAULT_RETRYABLE_ERROR_CODES | {_HTTP_INTERNAL_SERVER_ERROR}
 
 
