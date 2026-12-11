@@ -368,7 +368,11 @@ class ActivitySyncService(
             )
 
         except Exception:
+            # Re-raise: swallowing the initial query failure would silently skip
+            # reconciliation and leave stale executions in a non-terminal status.
+            # The caller decides whether to retry or give up.
             logger.exception("Failed to query stale executions during reconciliation")
+            raise
 
     async def _reconcile_single_execution(
         self,

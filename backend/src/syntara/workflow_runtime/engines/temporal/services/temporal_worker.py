@@ -46,6 +46,12 @@ if TYPE_CHECKING:
 
 logger = structlog.stdlib.get_logger(__name__)
 
+# Startup reconciliation retry policy: a transient database outage while
+# querying stale executions must not silently skip reconciliation, but the
+# worker should still start if reconciliation keeps failing.
+_STARTUP_RECONCILIATION_MAX_ATTEMPTS = 3
+_STARTUP_RECONCILIATION_RETRY_DELAY_SECONDS = 2.0
+
 
 class TemporalWorkerService:
     """Service for managing Temporal worker lifecycle."""
@@ -157,11 +163,22 @@ class TemporalWorkerService:
             # Register in global registry for access by internal activities
             set_activity_sync_service(self.activity_sync_service)
 
-            # Reconcile any executions stuck in non-terminal state from a previous worker crash
-            try:
-                await self.activity_sync_service.reconcile_stale_executions()
-            except Exception:
-                logger.exception("Startup reconciliation failed (non-fatal), worker continues")
+            # Reconcile any executions stuck in non-terminal state from a previous
+            # worker crash. Retry with backoff so a transient database failure is
+            # recovered from instead of leaving executions stuck; still non-fatal.
+            for attempt in range(1, _STARTUP_RECONCILIATION_MAX_ATTEMPTS + 1):
+                try:
+                    await self.activity_sync_service.reconcile_stale_executions()
+                    break
+                except Exception:
+                    if attempt == _STARTUP_RECONCILIATION_MAX_ATTEMPTS:
+                        logger.exception("Startup reconciliation failed (non-fatal), worker continues")
+                    else:
+                        logger.warning(
+                            "Startup reconciliation attempt failed, retrying",
+                            attempt=attempt,
+                        )
+                        await asyncio.sleep(_STARTUP_RECONCILIATION_RETRY_DELAY_SECONDS * attempt)
 
             # Initialize telemetry (reads installation ID from database)
             await initialize_telemetry()
