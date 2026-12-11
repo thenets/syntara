@@ -81,6 +81,15 @@ def _extract_node_ids(workflow_definition: dict[str, Any]) -> set[str]:
     return node_ids
 
 
+def _loop_node_ids(workflow_definition: dict[str, Any]) -> set[str]:
+    """Return the IDs of loop nodes — the only valid targets of iterate feedback edges."""
+    return {
+        node["id"]
+        for node in workflow_definition.get("nodes", [])
+        if node.get("type") == NodeType.LOOP and node.get("id") is not None
+    }
+
+
 def _check_definition_limits(workflow_definition: dict[str, Any]) -> list[ValidationFinding]:
     """Return structured findings for node/edge count violations.
 
@@ -117,6 +126,7 @@ def _check_definition_limits(workflow_definition: dict[str, Any]) -> list[Valida
 
 def _check_edge_references_findings(workflow_definition: dict[str, Any], node_ids: set[str]) -> list[ValidationFinding]:
     findings: list[ValidationFinding] = []
+    trigger_ids = {t.get("id") for t in workflow_definition.get("triggers", []) if t.get("id")}
     for edge in workflow_definition.get("edges", []):
         src, dst = edge["from"], edge["to"]
         if src not in node_ids:
@@ -128,12 +138,18 @@ def _check_edge_references_findings(workflow_definition: dict[str, Any], node_id
                     node_id=src,
                 )
             )
+        dst_message: str | None = None
         if dst not in node_ids:
+            dst_message = f"Edge references non-existent node '{dst}'"
+        elif dst in trigger_ids:
+            # Triggers are entry points; an edge ending at one is never valid.
+            dst_message = f"Edge from '{src}' cannot target trigger node '{dst}'"
+        if dst_message is not None:
             findings.append(
                 ValidationFinding(
                     severity=ValidationSeverity.error,
                     category=ValidationCategory.invalid_reference,
-                    message=f"Edge references non-existent node '{dst}'",
+                    message=dst_message,
                     node_id=dst,
                 )
             )
@@ -144,9 +160,13 @@ def _check_cycles_findings(workflow_definition: dict[str, Any], node_ids: set[st
     backend = InMemoryGraphBackend()
     for nid in node_ids:
         backend.add_node(nid, {})
+    loop_ids = _loop_node_ids(workflow_definition)
     for edge in workflow_definition.get("edges", []):
-        if edge.get("to_port") not in _FEEDBACK_PORTS:
-            backend.add_edge(edge["from"], edge["to"])
+        # Only a loop node accepts iterate feedback edges; anywhere else the
+        # port label does not exempt the edge from cycle detection.
+        if edge.get("to_port") in _FEEDBACK_PORTS and edge["to"] in loop_ids:
+            continue
+        backend.add_edge(edge["from"], edge["to"])
     cycles = backend.find_cycles()
     if cycles:
         cycle_desc = " -> ".join([*cycles[0], cycles[0][0]])

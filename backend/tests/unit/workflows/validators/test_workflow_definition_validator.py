@@ -360,6 +360,31 @@ class TestEdgeReferences:
             validator.validate_workflow_definition(definition)
 
 
+def test_edge_targeting_trigger_node_rejected(validator: WorkflowValidator) -> None:
+    """Triggers are entry points only; an edge ending at a trigger is invalid."""
+    definition: dict[str, Any] = {
+        "schema_version": "2.1.0",
+        "name": "edge-into-trigger",
+        "triggers": [
+            {"id": "t1", "type": "manual_trigger", "parameters": {}},
+            {"id": "t2", "type": "manual_trigger", "parameters": {}},
+        ],
+        "nodes": [{"id": "n1", "type": "script_python", "parameters": {"code": "1"}}],
+        "edges": [
+            {"from": "t1", "to": "n1"},
+            {"from": "n1", "to": "t2"},
+        ],
+    }
+    result = validator.collect_findings(definition)
+    assert result.error_count == 1
+    finding = result.findings[0]
+    assert finding.category == ValidationCategory.invalid_reference
+    assert finding.node_id == "t2"
+
+    with pytest.raises(SafeValueError, match="cannot target trigger node 't2'"):
+        validator.validate_workflow_definition(definition)
+
+
 class TestCycleDetection:
     """Cycle detection rejects cyclic workflow graphs."""
 
@@ -437,6 +462,30 @@ class TestCycleDetection:
                 {"from": "body", "to": "loop_node", "to_port": "iterate"},
             ],
         }
+        validator.validate_workflow_definition(definition)
+
+
+def test_iterate_back_edge_to_non_loop_node_rejected(validator: WorkflowValidator) -> None:
+    """Only loop nodes accept iterate feedback edges; elsewhere the edge counts in cycle detection."""
+    definition: dict[str, Any] = {
+        "schema_version": "2.1.0",
+        "name": "fake-iterate-cycle",
+        "triggers": [{"id": "t1", "type": "manual_trigger", "parameters": {}}],
+        "nodes": [
+            {"id": "a", "type": "script_python", "parameters": {"code": "1"}},
+            {"id": "b", "type": "script_python", "parameters": {"code": "2"}},
+        ],
+        "edges": [
+            {"from": "t1", "to": "a"},
+            {"from": "a", "to": "b"},
+            {"from": "b", "to": "a", "to_port": "iterate"},
+        ],
+    }
+    result = validator.collect_findings(definition)
+    assert result.is_valid is False
+    assert any(f.category == ValidationCategory.cycle_detected for f in result.findings)
+
+    with pytest.raises(SafeValueError, match="cycle"):
         validator.validate_workflow_definition(definition)
 
 
