@@ -13,14 +13,14 @@ companion to the health check's "is it alive?".
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from typing import TYPE_CHECKING
 
 import structlog
 
 if TYPE_CHECKING:
     from uuid import UUID
-from sqlmodel import col, or_, select
+from sqlmodel import col, select
 
 import syntara.integrations.adapters.aap
 import syntara.integrations.adapters.llm_provider
@@ -31,6 +31,7 @@ from syntara.core.models.principal import make_service_user
 from syntara.core.services.secret_service import create_secret_service
 from syntara.integrations.models import Integration
 from syntara.integrations.models.integration import IntegrationRefreshStatus, IntegrationType
+from syntara.integrations.services.clock import db_now, due_criterion
 from syntara.integrations.services.integration_service import IntegrationService
 from syntara.settings.cache.settings_cache import get_runtime_settings
 
@@ -72,10 +73,15 @@ async def run_resource_discovery() -> ResourceDiscoveryReport:
     settings = get_runtime_settings()
     interval_seconds: int = await settings.get("integrations.discovery_interval_seconds")
     batch_size: int = await settings.get("integrations.discovery_batch_size")
-    threshold = datetime.now(UTC) - timedelta(seconds=interval_seconds)
 
     # Fetch the due batch in a short-lived session; the per-integration loop is slow and network-bound.
     async with AsyncSessionLocal() as session:
+        # Due-ness is judged against the database clock, not this worker's
+        # local clock, so a skewed worker cannot postpone discovery for
+        # everyone else; a stamp dated after "now" is untrustworthy
+        # (skewed writer) and selects the row so the refresh overwrites it.
+        now = await db_now(session)
+        threshold = now - timedelta(seconds=interval_seconds)
         query = (
             select(Integration.id)
             .where(
@@ -84,10 +90,7 @@ async def run_resource_discovery() -> ResourceDiscoveryReport:
                 # Skip rows a manual UI refresh is already processing (AC: manual + periodic must not overlap).
                 # IS DISTINCT FROM keeps never-refreshed rows (refresh_status NULL) in the batch.
                 col(Integration.refresh_status).is_distinct_from(IntegrationRefreshStatus.REFRESHING),
-                or_(
-                    col(Integration.last_refreshed_at).is_(None),
-                    col(Integration.last_refreshed_at) < threshold,
-                ),
+                due_criterion(Integration.last_refreshed_at, now=now, interval=timedelta(seconds=interval_seconds)),
             )
             .order_by(col(Integration.last_refreshed_at).asc().nulls_first())
             .limit(batch_size)
