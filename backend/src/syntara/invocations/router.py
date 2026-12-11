@@ -37,6 +37,7 @@ from syntara.core.models import User
 from syntara.core.syntara_router import SyntaraRouter
 from syntara.core.utils.session_factory import create_session_factory_from_request
 from syntara.workflow_runtime.execution import WorkflowExecutionService
+from syntara.workflows.exceptions import TemporalUnavailableError
 from syntara.workflows.executions_router import get_temporal_execution_service
 
 router = SyntaraRouter(prefix="/invocations", tags=["Invocation"])
@@ -64,6 +65,26 @@ _invocation_perm_create_json = PermissionChecker("invocation", "create", body_pr
 _invocation_perm_create_form = PermissionChecker("invocation", "create", form_project_field="project_id")
 _invocation_perm_read = PermissionChecker("invocation", "read")
 _invocation_perm_cancel = PermissionChecker("invocation", "cancel")
+
+
+def _require_workflow_runtime(service: InvocationService) -> None:
+    """Reject invocation creation when the workflow runtime is unavailable.
+
+    Accepting the request without Temporal would persist the invocation with a
+    stub execution no worker ever picks up, leaving it stuck in "created" while
+    the client holds a 202 it can act on. Raising here lets the registered
+    handler answer with a service-unavailable problem response instead.
+
+    Args:
+        service: Invocation service the endpoint was wired with
+
+    Raises:
+        TemporalUnavailableError: If no workflow execution service is available
+
+    """
+    if service.temporal_service is None:
+        raise TemporalUnavailableError("invocation creation")  # noqa: EM101, TRY003
+
 
 # ============================================================================
 # Dependency Injection Providers
@@ -207,8 +228,10 @@ async def create_invocation(
 
     Raises:
         HTTPException: 503 if LLM not configured
+        TemporalUnavailableError: 503 if the workflow runtime is unavailable
 
     """
+    _require_workflow_runtime(service)
     return await service.create_invocation(
         prompt=request_body.prompt,
         session_id=request_body.session_id,
@@ -245,8 +268,10 @@ async def create_invocation_chat(
 
     Raises:
         HTTPException: 400 for validation errors, 503 if LLM not configured
+        TemporalUnavailableError: 503 if the workflow runtime is unavailable
 
     """
+    _require_workflow_runtime(service)
     prompt, session_id = _validate_multipart_required_fields(form.prompt, form.session_id)
     context_data: dict[str, object] | None = json.loads(form.context_data) if form.context_data else None
     if context_data is not None:
