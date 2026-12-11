@@ -433,3 +433,57 @@ class TestSwitchCaseConditionValidation:
         """Empty condition on a switch case is rejected at validation time."""
         with pytest.raises(ValidationError):
             SwitchCase(port="c0", label="Case 0", condition="")
+
+
+def _switch_parameter_cases(*ports: str) -> list[SwitchCase]:
+    """One case per port with unique labels and conditions."""
+    return [SwitchCase(port=port, label=f"Case {index}", condition="1 == 1") for index, port in enumerate(ports)]
+
+
+def test_switch_node_rejects_duplicate_case_ports() -> None:
+    """Two cases routing to the same port would schedule both downstream branches."""
+    with pytest.raises(ValidationError, match="Duplicate case ports"):
+        SwitchNodeParameters(cases=_switch_parameter_cases("c0", "c0"))
+
+
+def test_switch_node_rejects_case_port_matching_explicit_default_port() -> None:
+    """A case sharing the explicit default port runs the case and default branches together."""
+    with pytest.raises(ValidationError, match="conflicts with default_port"):
+        SwitchNodeParameters(cases=_switch_parameter_cases("c0"), default_port="c0")
+
+
+def test_switch_node_rejects_case_port_matching_implicit_default_port() -> None:
+    """Unset default_port still routes unmatched values to 'default' at runtime."""
+    with pytest.raises(ValidationError, match="conflicts with default_port"):
+        SwitchNodeParameters(cases=_switch_parameter_cases("default"))
+
+
+def test_switch_node_accepts_unique_case_ports_with_default() -> None:
+    """Distinct case ports plus a distinct default port stay valid."""
+    p = SwitchNodeParameters(cases=_switch_parameter_cases("c0", "c1"), default_port="fallback")
+    assert [case.port for case in p.cases] == ["c0", "c1"]
+
+
+def test_workflow_definition_rejects_duplicate_switch_case_ports() -> None:
+    """The full definition parse rejects a switch whose cases share a port."""
+    with pytest.raises(ValidationError, match="Duplicate case ports"):
+        WorkflowDefinition.model_validate(
+            {
+                "schema_version": "2.1.0",
+                "name": "dup-switch-ports",
+                "triggers": [{"id": "trigger", "type": "manual_trigger", "parameters": {}}],
+                "nodes": [
+                    {
+                        "id": "switch_1",
+                        "type": "switch",
+                        "parameters": {
+                            "cases": [
+                                {"port": "case_0", "label": "A", "condition": "1 == 1"},
+                                {"port": "case_0", "label": "B", "condition": "0 == 1"},
+                            ]
+                        },
+                    }
+                ],
+                "edges": [{"from": "trigger", "to": "switch_1"}],
+            }
+        )
