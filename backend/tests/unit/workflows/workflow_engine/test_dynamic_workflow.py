@@ -1765,6 +1765,54 @@ class TestBuildResultStatus:
         assert "node_a" not in result["failed_activities"]
 
 
+class TestLoopBodyFailureStatus:
+    """A body failure absorbed by the loop's continue_on_failure must not fail the run."""
+
+    def test_cof_loop_body_failure_reports_completed_with_errors(self) -> None:
+        """Loop with COF and a failing body node: run ends completed_with_errors, successor still runs."""
+        backend = InMemoryGraphBackend()
+        backend.add_node("trigger", {"id": "trigger", "type": "manual_trigger", "parameters": {}})
+        backend.add_node(
+            "loop_node",
+            {
+                "id": "loop_node",
+                "type": "loop",
+                "parameters": {"type": "for_each", "items": [1, 2]},
+                "settings": {"continue_on_failure": True},
+            },
+        )
+        backend.add_node("iterate", {"id": "iterate", "type": "script_python", "parameters": {}})
+        backend.add_node("after_loop", {"id": "after_loop", "type": "script_python", "parameters": {}})
+        backend.add_edge("trigger", "loop_node")
+        backend.add_edge("loop_node", "iterate", {"from_port": "iterate"})
+        backend.add_edge("iterate", "loop_node", {"to_port": "iterate"})
+        backend.add_edge("loop_node", "after_loop", {"from_port": "complete"})
+        graph = WorkflowGraph(backend)
+
+        wf = _make_workflow()
+        wf.loop_body_map["iterate"] = "loop_node"
+        wf.resolver.set_namespace("loop_node", {"status": "iterating"})
+        wf.node_control_data["loop_node"] = {"next_port": "iterate", "current_index": 0}
+        wf._build_converge_branch_nodes_index(graph)
+
+        wf._handle_node_failure("iterate", Exception("Script exited with code 1"), graph)
+
+        assert "iterate" in wf.failed_nodes
+        assert "loop_node" in wf.failed_nodes
+        assert "loop_node" in wf._cof_failed_nodes
+        assert wf.node_control_data["loop_node"]["next_port"] == "complete"
+        assert wf._has_unhandled_failure is False
+        assert "after_loop" not in wf.skipped_nodes
+        result = wf._build_result("exec-1", include_node_results=False)
+        assert result["status"] == "completed_with_errors"
+        assert result["failed_activities"]["iterate"]
+
+        # The loop's "complete" port still routes to its successor.
+        pending: dict[str, asyncio.Task[Any]] = {}
+        _run_schedule_successors(wf, "loop_node", graph, pending)
+        assert "after_loop" in pending
+
+
 class TestHandleNodeFailureCancellation:
     """_handle_node_failure maps InvocationCancelledError to cancelled, not failed."""
 

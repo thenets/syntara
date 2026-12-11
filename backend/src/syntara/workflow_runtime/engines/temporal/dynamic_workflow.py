@@ -688,7 +688,10 @@ class OrchestratorWorkflow(WorkflowRetryMixin, WorkflowConvergeMixin, WorkflowAp
         if continue_on_failure:
             self._cof_failed_nodes.add(node_id)
             return
-        if node_id not in self._converge_branch_nodes:
+        # Loop body nodes defer the flag to _propagate_loop_body_failure: the
+        # parent loop's own continue_on_failure can still absorb the failure,
+        # in which case the run ends completed_with_errors, not failed.
+        if node_id not in self._converge_branch_nodes and node_id not in self.loop_body_map:
             self._has_unhandled_failure = True
         self._mark_downstream_as_skipped(node_id, graph)
 
