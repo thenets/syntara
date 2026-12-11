@@ -137,6 +137,35 @@ class WebSocketStreamingHandler(BaseWebSocketStreamingHandler):
         """
         return lambda e: e.get("type") == "final_snapshot"
 
+    def get_replay_parameters(
+        self,
+        replay_count: str,
+        last_event_id: str | None,
+        session_state: dict[str, Any],
+    ) -> tuple[str | None, int | None]:
+        """Replay the full history for live-only clients of a finished execution.
+
+        A live-only connection reads from the tail of the stream, past the
+        end-of-stream event of an execution that already finished, so no event
+        would ever arrive. Replay from the beginning instead: the client still
+        receives the final state and the stream stops at the end-of-stream
+        marker, closing the connection normally.
+
+        Args:
+            replay_count: Number of historical events to replay ("all", "0", or numeric string)
+            last_event_id: Specific event ID to resume from (takes precedence)
+            session_state: Session state dict with the current execution status
+
+        Returns:
+            Tuple of (start_id, replay): ("0-0", None) for a finished
+            execution on a live-only connection, otherwise the default logic
+
+        """
+        execution_status = session_state.get("execution_status")
+        if last_event_id is None and replay_count == "0" and execution_status in TERMINAL_EXECUTION_STATUSES:
+            return "0-0", None
+        return super().get_replay_parameters(replay_count, last_event_id, session_state)
+
     def get_resource_id(self, session_state: dict[str, Any]) -> str:
         """Get execution ID as resource ID.
 
