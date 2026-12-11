@@ -225,6 +225,23 @@ class TestDeleteServiceAccount:
         with pytest.raises(ServiceAccountNotFoundError):
             await service.delete_service_account(uuid4())
 
+    @pytest.mark.asyncio
+    async def test_delete_locks_account_row_before_cleanup(
+        self, service: ServiceAccountService, mock_session: AsyncMock
+    ) -> None:
+        """Deleting must lock the account row first so a concurrent credential create serializes."""
+        mock_sa = MagicMock(spec=ServiceAccount)
+        mock_result = MagicMock()
+        mock_result.one_or_none.return_value = mock_sa
+        mock_session.exec.return_value = mock_result
+
+        await service.delete_service_account(uuid4())
+
+        first_stmt = mock_session.exec.call_args_list[0][0][0]
+        stmt_str = str(first_stmt)
+        assert "service_accounts" in stmt_str
+        assert "FOR UPDATE" in stmt_str
+
 
 class TestDisableServiceAccount:
     """Tests for disabling a service account."""

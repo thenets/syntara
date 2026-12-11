@@ -119,8 +119,13 @@ class ServiceAccountService(UserReferenceResolverMixin, BaseService):
         )
         return dict(result.all())
 
-    async def get_service_account(self, service_account_id: UUID) -> ServiceAccount:
+    async def get_service_account(self, service_account_id: UUID, *, for_update: bool = False) -> ServiceAccount:
         """Get a service account by ID.
+
+        Args:
+            service_account_id: ID of the service account.
+            for_update: Lock the row so writers (e.g. credential creation)
+                serialize against mutations performed while holding the lock.
 
         Raises:
             ServiceAccountNotFoundError: If not found.
@@ -129,6 +134,8 @@ class ServiceAccountService(UserReferenceResolverMixin, BaseService):
         query = select(ServiceAccount).where(
             ServiceAccount.id == service_account_id,
         )
+        if for_update:
+            query = query.with_for_update()
         result = await self.session.exec(query)
         service_account = result.one_or_none()
 
@@ -220,7 +227,10 @@ class ServiceAccountService(UserReferenceResolverMixin, BaseService):
             ServiceAccountNotFoundError: If not found.
 
         """
-        service_account = await self.get_service_account(service_account_id)
+        # Lock the account row first: a concurrent credential create holding
+        # the same lock cannot commit between the bulk credential delete and
+        # the account delete, so the delete always removes a consistent set.
+        service_account = await self.get_service_account(service_account_id, for_update=True)
         sa_name = service_account.name
 
         # Delete all credentials for this SA
