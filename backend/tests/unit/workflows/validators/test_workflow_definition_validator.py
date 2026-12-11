@@ -1284,6 +1284,115 @@ class TestScheduledTriggerConfigFindings:
         assert all(f.field_path == "parameters.timezone" for f in scheduled)
 
 
+def _wait_definition(duration: int) -> dict[str, Any]:
+    """Build a minimal workflow whose single node is a wait of *duration* seconds."""
+    return {
+        "schema_version": "2.1.0",
+        "name": "wait-duration-test",
+        "triggers": [{"id": "t1", "type": "manual_trigger", "parameters": {}}],
+        "nodes": [{"id": "wait_1", "type": "wait", "parameters": {"duration": duration}}],
+        "edges": [{"from": "t1", "to": "wait_1"}],
+    }
+
+
+def test_wait_duration_at_catalog_default_max_passes(validator: WorkflowValidator) -> None:
+    """A duration equal to the settings-catalog default maximum validates clean."""
+    result = validator.collect_findings(_wait_definition(2_592_000))
+    assert result.is_valid is True
+    assert result.findings == []
+
+
+def test_wait_duration_one_second_over_default_max_is_error(validator: WorkflowValidator) -> None:
+    """The runtime wait activity only enforces the maximum once a timer is armed.
+
+    collect_findings must report over-limit durations when the definition is
+    validated or saved, the way converge and approval misconfigurations are
+    reported.
+    """
+    result = validator.collect_findings(_wait_definition(2_592_001))
+    assert result.is_valid is False
+    duration_errors = [f for f in result.findings if f.field_path == "parameters.duration"]
+    assert len(duration_errors) == 1
+    assert duration_errors[0].node_id == "wait_1"
+    assert "2592001" in duration_errors[0].message
+
+
+def test_wait_duration_far_above_representable_range_is_error(validator: WorkflowValidator) -> None:
+    """Durations no timer could represent are rejected, not mis-scheduled."""
+    result = validator.collect_findings(_wait_definition(100_000_000_000_000))
+    assert result.is_valid is False
+    duration_errors = [f for f in result.findings if f.field_path == "parameters.duration"]
+    assert len(duration_errors) == 1
+    assert duration_errors[0].node_id == "wait_1"
+    assert "100000000000000" in duration_errors[0].message
+
+
+def test_wait_duration_seconds_overflow_magnitude_is_error(validator: WorkflowValidator) -> None:
+    """64-bit overflow magnitudes are rejected like any other over-limit value."""
+    result = validator.collect_findings(_wait_definition(9_223_372_036_854_775_808))
+    assert result.is_valid is False
+    duration_errors = [f for f in result.findings if f.field_path == "parameters.duration"]
+    assert len(duration_errors) == 1
+    assert duration_errors[0].node_id == "wait_1"
+
+
+def test_wait_duration_within_explicit_configured_max_passes(validator: WorkflowValidator) -> None:
+    """A max raised above the catalog default accepts proportionally longer waits."""
+    result = validator.collect_findings(
+        _wait_definition(2_592_001),
+        max_wait_duration_seconds=3_600_000,
+    )
+    assert result.is_valid is True
+    assert result.findings == []
+
+
+def test_wait_duration_above_explicit_configured_max_is_error(validator: WorkflowValidator) -> None:
+    """A max lowered below the catalog default rejects proportionally shorter waits."""
+    result = validator.collect_findings(
+        _wait_definition(3_601),
+        max_wait_duration_seconds=3_600,
+    )
+    assert result.is_valid is False
+    duration_errors = [f for f in result.findings if f.field_path == "parameters.duration"]
+    assert len(duration_errors) == 1
+    assert "3600" in duration_errors[0].message
+
+
+def test_wait_duration_over_representable_range_rejected_even_with_higher_max(
+    validator: WorkflowValidator,
+) -> None:
+    """No configured maximum can allow a duration the durable timer cannot represent."""
+    result = validator.collect_findings(
+        _wait_definition(90_000_000_000_000),
+        max_wait_duration_seconds=999_999_999_999_999,
+    )
+    assert result.is_valid is False
+    duration_errors = [f for f in result.findings if f.field_path == "parameters.duration"]
+    assert len(duration_errors) == 1
+    assert "90000000000000" in duration_errors[0].message
+
+
+def test_only_over_limit_wait_node_is_flagged(validator: WorkflowValidator) -> None:
+    definition = _wait_definition(2_592_001)
+    definition["nodes"].append({"id": "wait_2", "type": "wait", "parameters": {"duration": 60}})
+    definition["edges"].append({"from": "wait_1", "to": "wait_2"})
+    result = validator.collect_findings(definition)
+    duration_errors = [f for f in result.findings if f.field_path == "parameters.duration"]
+    assert len(duration_errors) == 1
+    assert duration_errors[0].node_id == "wait_1"
+
+
+def test_wait_duration_ceiling_matches_representable_range() -> None:
+    """The hard cap is the largest whole-second timedelta the timer supports."""
+    from datetime import timedelta
+
+    from syntara.workflows.validators.workflow_definition import ABSOLUTE_MAX_WAIT_DURATION_SECONDS
+
+    timedelta(seconds=ABSOLUTE_MAX_WAIT_DURATION_SECONDS)
+    with pytest.raises(OverflowError):
+        timedelta(seconds=ABSOLUTE_MAX_WAIT_DURATION_SECONDS + 1)
+
+
 class TestBestBranchMessages:
     """Direct tests for _best_branch_messages edge cases."""
 

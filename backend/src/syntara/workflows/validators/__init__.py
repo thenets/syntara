@@ -5,7 +5,12 @@ This module provides validation for workflow definitions and metadata.
 
 from syntara.settings.cache.settings_cache import get_runtime_settings
 
-from .workflow_definition import WorkflowValidator, collect_scheduled_trigger_config_findings
+from .workflow_definition import (
+    MAX_WAIT_DURATION_SETTING_KEY,
+    WorkflowValidator,
+    collect_scheduled_trigger_config_findings,
+    default_max_wait_duration_seconds,
+)
 from .workflow_integrations import validate_workflow_references
 
 # Convenience singleton instance for easy usage
@@ -18,9 +23,19 @@ async def get_system_continue_on_failure() -> bool:
     return await cache.get_bool("workflow_engine.continue_on_failure", default=False)
 
 
+async def get_max_wait_duration_seconds() -> int:
+    """Fetch the admin-configured maximum wait-node duration from settings cache."""
+    cache = get_runtime_settings()
+    return await cache.get_int(
+        MAX_WAIT_DURATION_SETTING_KEY,
+        default=default_max_wait_duration_seconds(),
+    )
+
+
 __all__ = [
     "WorkflowValidator",
     "collect_scheduled_trigger_config_findings",
+    "get_max_wait_duration_seconds",
     "get_system_continue_on_failure",
     "validate_workflow_references",
     "workflow_validator",

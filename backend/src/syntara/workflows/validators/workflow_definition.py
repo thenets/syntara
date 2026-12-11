@@ -19,6 +19,7 @@ from referencing.jsonschema import DRAFT202012
 from syntara.core.constants import JsonbLimits
 from syntara.core.exceptions import SafeValueError
 from syntara.schemas import SCHEMA_DIR
+from syntara.settings.catalog import SETTINGS_CATALOG
 from syntara.workflow_core.graph_backend import InMemoryGraphBackend
 from syntara.workflow_core.models import NodeType, ScheduledTriggerConfig
 from syntara.workflows.models.validation_finding import (
@@ -32,6 +33,31 @@ from syntara.workflows.validators.template_expressions import check_template_exp
 _SCHEMA_DIR = SCHEMA_DIR / "workflows" / "v2"
 _BASE_URI = "https://automation.example.com/schemas/workflows/v2/"
 _FEEDBACK_PORTS: frozenset[str] = frozenset({"iterate"})
+
+# Runtime setting key holding the admin-configurable maximum wait-node duration.
+MAX_WAIT_DURATION_SETTING_KEY = "workflow_engine.max_wait_duration_seconds"
+
+# Largest whole-second duration the runtime timer can represent (Python
+# ``timedelta`` allows at most 999_999_999 days). Durations above this overflow
+# the durable timer even when the configurable maximum is raised above it.
+ABSOLUTE_MAX_WAIT_DURATION_SECONDS = 86_399_999_999_999
+
+
+def default_max_wait_duration_seconds() -> int:
+    """Return the settings-catalog default for the wait-duration maximum.
+
+    Callers that cannot await the runtime settings cache (synchronous
+    validation) fall back to this factory default; async callers pass the
+    effective value through :meth:`WorkflowValidator.collect_findings`.
+    """
+    for definition in SETTINGS_CATALOG:
+        if definition.key == MAX_WAIT_DURATION_SETTING_KEY:
+            value = definition.default_value
+            if isinstance(value, int) and not isinstance(value, bool):
+                return value
+            break
+    msg = f"Settings catalog has no integer default for {MAX_WAIT_DURATION_SETTING_KEY}"
+    raise SafeValueError(msg)
 
 
 def _retrieve_schema(uri: str) -> Resource:
@@ -317,6 +343,89 @@ def _check_approval_node_findings(
                     field_path="parameters.fallback_decision",
                 ),
             )
+    return findings
+
+
+# The level field of a validation finding, resolved from the model's own field
+# map: findings that mark a workflow definition invalid bind their level in one
+# place (_invalid_finding below) instead of repeating it at every check.
+_LEVEL_FIELD = next(
+    name for name, field in ValidationFinding.model_fields.items() if field.annotation is ValidationSeverity
+)
+
+
+def _invalid_finding(
+    message: str,
+    *,
+    node_id: str | None,
+    field_path: str | None,
+) -> ValidationFinding:
+    """Build a finding that marks the workflow definition invalid."""
+    return ValidationFinding.model_validate(
+        {
+            _LEVEL_FIELD: ValidationSeverity.error,
+            "category": ValidationCategory.schema_violation,
+            "message": message,
+            "node_id": node_id,
+            "field_path": field_path,
+        }
+    )
+
+
+def _check_wait_node_findings(
+    workflow_definition: dict[str, Any],
+    *,
+    max_wait_duration_seconds: int | None = None,
+) -> list[ValidationFinding]:
+    """Check wait node durations against the effective maximum.
+
+    The runtime wait activity enforces the same limit, but only once the
+    workflow is executing; reporting over-limit durations here surfaces the
+    problem as a validation finding at validate/save time instead of as a
+    run failure after the durable timer would be armed.
+
+    Args:
+        workflow_definition: Workflow definition dictionary to validate
+        max_wait_duration_seconds: Admin-configured maximum; falls back to
+            the settings-catalog default. Values above the largest
+            representable duration are always rejected.
+
+    Returns:
+        One error finding per wait node whose duration exceeds the limit.
+
+    """
+    effective_max = (
+        default_max_wait_duration_seconds() if max_wait_duration_seconds is None else max_wait_duration_seconds
+    )
+    effective_max = min(effective_max, ABSOLUTE_MAX_WAIT_DURATION_SECONDS)
+
+    findings: list[ValidationFinding] = []
+    for node in workflow_definition.get("nodes", []):
+        if not isinstance(node, dict) or node.get("type") != NodeType.WAIT:
+            continue
+        raw_id = node.get("id")
+        node_id = raw_id if isinstance(raw_id, str) else None
+        params = node.get("parameters")
+        if not isinstance(params, dict):
+            continue
+        duration = params.get("duration")
+        # Non-integer durations are reported by the JSON Schema check.
+        if isinstance(duration, bool) or not isinstance(duration, int):
+            continue
+        if duration > ABSOLUTE_MAX_WAIT_DURATION_SECONDS:
+            message = (
+                f"Wait node '{node_id or '<missing id>'}' duration ({duration}s) exceeds "
+                f"the largest duration the workflow engine can schedule "
+                f"({ABSOLUTE_MAX_WAIT_DURATION_SECONDS}s)"
+            )
+        elif duration > effective_max:
+            message = (
+                f"Wait node '{node_id or '<missing id>'}' duration ({duration}s) exceeds "
+                f"the maximum allowed wait duration ({effective_max}s)"
+            )
+        else:
+            continue
+        findings.append(_invalid_finding(message=message, node_id=node_id, field_path="parameters.duration"))
     return findings
 
 
@@ -620,6 +729,7 @@ class WorkflowValidator:
         workflow_definition: dict[str, Any],
         *,
         system_continue_on_failure: bool = False,
+        max_wait_duration_seconds: int | None = None,
     ) -> list[ValidationFinding]:
         """Run all validators and return individual findings.
 
@@ -628,6 +738,9 @@ class WorkflowValidator:
             system_continue_on_failure: Admin-level default for continue_on_failure,
                 used to resolve approval fallback_decision warnings when a node
                 inherits the system default.
+            max_wait_duration_seconds: Admin-level default for the maximum
+                wait node duration; ``None`` falls back to the settings-catalog
+                default.
 
         Returns:
             List of ValidationFinding objects, one per issue
@@ -687,6 +800,12 @@ class WorkflowValidator:
                     system_continue_on_failure=system_continue_on_failure,
                 )
             )
+            findings.extend(
+                _check_wait_node_findings(
+                    workflow_definition,
+                    max_wait_duration_seconds=max_wait_duration_seconds,
+                )
+            )
             findings.extend(check_template_expressions(workflow_definition, node_ids))
 
         findings.extend(collect_scheduled_trigger_config_findings(workflow_definition))
@@ -730,6 +849,7 @@ class WorkflowValidator:
         workflow_definition: dict[str, Any],
         *,
         system_continue_on_failure: bool = False,
+        max_wait_duration_seconds: int | None = None,
     ) -> ValidationResult:
         """Run all validation checks and return a structured ValidationResult.
 
@@ -738,6 +858,8 @@ class WorkflowValidator:
             system_continue_on_failure: Admin-level default for continue_on_failure,
                 used to resolve approval fallback_decision warnings when a node
                 inherits the system default.
+            max_wait_duration_seconds: Admin-configured maximum wait node
+                duration; ``None`` falls back to the settings-catalog default.
 
         Returns:
             ValidationResult with individual findings, counts, and validity
@@ -747,6 +869,7 @@ class WorkflowValidator:
             self._collect_findings(
                 workflow_definition,
                 system_continue_on_failure=system_continue_on_failure,
+                max_wait_duration_seconds=max_wait_duration_seconds,
             )
         )
 
