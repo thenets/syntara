@@ -17,7 +17,9 @@ _TRUNCATION_SUFFIX = "...<truncated>"
 def _serialized_size(value: Any) -> int:  # noqa: ANN401
     """Return the serialized byte size of a value."""
     try:
-        return len(json.dumps(value, default=str).encode())
+        # ensure_ascii=False keeps the measurement in raw UTF-8 bytes, the same
+        # unit the truncation cut math uses.
+        return len(json.dumps(value, default=str, ensure_ascii=False).encode())
     except (TypeError, ValueError):
         return len(str(value).encode())
 
@@ -132,7 +134,7 @@ def enforce_payload_limit[T: BaseModel](data: T, max_bytes: int) -> T:
 
     # Fast bail — check total size first
     try:
-        total = len(json.dumps(structured_data, default=str).encode())
+        total = len(json.dumps(structured_data, default=str, ensure_ascii=False).encode())
     except (TypeError, ValueError):
         return data
     if total <= max_bytes:
