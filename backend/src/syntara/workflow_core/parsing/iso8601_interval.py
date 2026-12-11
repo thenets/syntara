@@ -15,7 +15,7 @@ be imported from both:
 
 import re
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 from syntara.core.exceptions import SafeValueError
 
@@ -103,8 +103,16 @@ def parse_iso8601_duration(duration_str: str) -> timedelta:
 def _parse_iso_datetime(dt_str: str) -> datetime:
     """Parse an ISO 8601 datetime string to a timezone-aware datetime.
 
+    The datetime must also denote a UTC instant inside the representable
+    ``datetime`` range. A valid wall-clock datetime can fall outside it once
+    its timezone offset is applied (e.g. ``9999-12-31T23:59:59-05:00`` is
+    year 10000 in UTC); such bounds are rejected here so validate and
+    publish fail on the input instead of the schedule build overflowing
+    later.
+
     Raises:
-        SafeValueError: If the string is not valid ISO 8601 or lacks timezone info.
+        SafeValueError: If the string is not valid ISO 8601, lacks timezone
+            info, or its UTC instant falls outside the representable range.
 
     """
     try:
@@ -115,6 +123,14 @@ def _parse_iso_datetime(dt_str: str) -> datetime:
     if dt.tzinfo is None:
         msg = f"Datetime must include timezone info: '{dt_str}'"
         raise SafeValueError(msg)
+    try:
+        dt.astimezone(UTC)
+    except OverflowError as e:
+        msg = (
+            f"Datetime is outside the representable UTC range: '{dt_str}'. "
+            "The timezone offset shifts the instant past the minimum or maximum supported datetime."
+        )
+        raise SafeValueError(msg) from e
     return dt
 
 
