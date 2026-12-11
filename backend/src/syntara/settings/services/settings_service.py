@@ -382,6 +382,12 @@ class SettingsService(BaseService):
                 updated_at=datetime.now(UTC),
             )
 
+        # Core UPDATE bypasses the ORM before_flush hook that propagates the
+        # actor context to Postgres, so apply it explicitly for the audit trigger.
+        from syntara.core.database.session import apply_audit_context  # noqa: PLC0415
+
+        await self.session.run_sync(apply_audit_context)
+
         result = await self.session.exec(stmt)
 
         if result.rowcount == 0:
