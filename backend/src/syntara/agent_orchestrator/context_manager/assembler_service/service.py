@@ -314,10 +314,13 @@ class AssemblerService:
             Payload dictionary with document content
 
         """
-        # Assemble document content into payload
+        # Assemble document content into payload, including the identity
+        # fields used to label each document when rendering the LLM prompt
         document_contents = [
             {
                 "content": doc.content,
+                "filename": doc.file_metadata.filename if doc.file_metadata else None,
+                "file_id": str(doc.file_metadata.id) if doc.file_metadata else None,
                 "source_type": doc.source_type,
                 "relevancy_score": doc.relevancy_score,
             }
