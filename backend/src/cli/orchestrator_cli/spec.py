@@ -29,6 +29,12 @@ _CACHED_SPEC_JSON = _CONFIG_DIR / "openapi.json"
 _LEGACY_CACHED_SPEC_YAML = _CONFIG_DIR / "openapi.yaml"
 _HASH_MANIFEST = _CONFIG_DIR / "spec-hashes.json"
 
+# Name of the stamp file written next to the JSON cache.  It records the
+# sha256 of the packaged ``openapi.yaml`` at cache-write time, so the
+# wheel-install fallback can tell whether the cache was written by the
+# currently installed CLI build.
+_CACHED_SPEC_STAMP_NAME = "spec-cache-stamp.json"
+
 # ---------------------------------------------------------------------------
 # Project root / schemas discovery
 # ---------------------------------------------------------------------------
@@ -143,12 +149,51 @@ def _bundle_spec(schemas_dir: Path) -> dict[str, Any]:
         raise FileNotFoundError(msg)
 
 
+def _packaged_spec_path() -> Path:
+    """Return the openapi.yaml bundled inside the installed CLI package."""
+    return Path(__file__).resolve().parent / "openapi.yaml"
+
+
+def _packaged_spec_digest() -> str | None:
+    """Return the sha256 of the packaged openapi.yaml, or None if it is absent."""
+    with phase("spec.packaged_spec_digest"):
+        try:
+            return hashlib.sha256(_packaged_spec_path().read_bytes()).hexdigest()
+        except OSError:
+            return None
+
+
+def _stamp_path() -> Path:
+    """Return the build-stamp file that accompanies the JSON cache."""
+    return _CACHED_SPEC_JSON.with_name(_CACHED_SPEC_STAMP_NAME)
+
+
+def _cached_spec_matches_packaged() -> bool:
+    """Return whether the JSON cache was written by the current CLI build.
+
+    The stamp written next to the cache records the sha256 of the packaged
+    openapi.yaml at cache-write time.  A mismatch — or a missing stamp, as
+    left behind by caches written before stamps existed — means the cache
+    may not describe the installed spec and must not be trusted.
+    """
+    digest = _packaged_spec_digest()
+    if digest is None:
+        # No packaged spec to validate against; the cache is all there is.
+        return True
+    try:
+        stamp: object = json.loads(_stamp_path().read_text())
+    except (json.JSONDecodeError, OSError):
+        return False
+    return stamp == digest
+
+
 def _save_cached_spec(spec: dict[str, Any]) -> None:
     with phase("spec.save_cached_spec"):
         _CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         _CACHED_SPEC_JSON.write_text(
             json.dumps(spec, ensure_ascii=False, separators=(",", ":")),
         )
+        _stamp_path().write_text(json.dumps(_packaged_spec_digest()))
 
 
 def _load_json_spec(path: Path) -> dict[str, Any]:
@@ -203,7 +248,8 @@ def load_spec() -> dict[str, Any]:
     3. If hashes match and a cached spec exists, load from cache.
     4. Otherwise, re-bundle, save the spec and the new manifest.
     5. If no schemas dir is found (e.g. pip-installed outside the project),
-       fall back to the cached spec or the in-package copy.
+       fall back to the cached spec (only when it was written by the current
+       CLI build) or the in-package copy.
     """
     with phase("spec.load_spec"):
         with phase("spec.find_schemas_dir"):
@@ -228,11 +274,14 @@ def load_spec() -> dict[str, Any]:
             _save_manifest(current_manifest)
             return spec
 
-        cached_fallback = _load_cached_spec()
-        if cached_fallback is not None:
-            return cached_fallback
+        # A cache written by a different CLI build (e.g. before an upgrade)
+        # must not mask the spec shipped with the installed package.
+        if _cached_spec_matches_packaged():
+            cached_fallback = _load_cached_spec()
+            if cached_fallback is not None:
+                return cached_fallback
 
-        package_spec = Path(__file__).resolve().parent / "openapi.yaml"
+        package_spec = _packaged_spec_path()
         if package_spec.exists():
             note("spec_source", "package_openapi_yaml")
             with phase("spec.load_package_fallback"), package_spec.open("rb") as f:
