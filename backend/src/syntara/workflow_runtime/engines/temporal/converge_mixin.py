@@ -244,6 +244,7 @@ class WorkflowConvergeMixin:
                 graph,
                 pending_tasks,
                 input_parameters=converge_node.parameters,
+                upstream_failure_id=upstream_failure_id,
             )
 
     def _converge_failure_message(
@@ -438,12 +439,19 @@ class WorkflowConvergeMixin:
         pending_tasks: dict[str, asyncio.Task[Any]] | None = None,
         *,
         input_parameters: dict[str, Any] | None = None,
+        upstream_failure_id: str | None = None,
     ) -> None:
         """Mark a converge node as failed and clean up.
 
         Checks ``continue_on_failure`` on the converge node: when true the
         failure is recorded but downstream nodes are scheduled instead of
-        skipped (via ``_timed_out_converge_nodes``).
+        skipped (via ``_timed_out_converge_nodes``). That consolation only
+        covers failures that started inside the converge's fan-out (a branch
+        node failed or timed out). ``upstream_failure_id`` names the node the
+        failure propagated from; when it sits outside the fan-out and was not
+        already absorbed by a continue_on_failure elsewhere, that node's own
+        setting governs the run, so the converge fails without consolation and
+        its successors are skipped like any other downstream node.
         """
         node = graph.get_node(node_id)
         failed_node_temporal_ids = getattr(self, "failed_node_temporal_ids", {})
@@ -459,6 +467,13 @@ class WorkflowConvergeMixin:
             self._record_input_history(node, input_parameters)
 
         cof = resolve_continue_on_failure(node, self._runtime_settings)
+        # An upstream failure already absorbed elsewhere does not stop the run,
+        # so the converge's own continue_on_failure still governs it.
+        failure_inside_fanout = (
+            upstream_failure_id is None
+            or upstream_failure_id in self._cof_failed_nodes
+            or node_id in self._converge_branch_nodes.get(upstream_failure_id, set())
+        )
 
         self.failed_nodes[node_id] = error_msg
         self.skipped_nodes.discard(node_id)
@@ -480,7 +495,7 @@ class WorkflowConvergeMixin:
                     and not self._is_selected_retry_path_node(branch_node_id, graph)
                 ):
                     self._detached_nodes.add(branch_node_id)
-        if cof:
+        if cof and failure_inside_fanout:
             self._cof_failed_nodes.add(node_id)
             for branch_node_id, converge_ids in self._converge_branch_nodes.items():
                 if node_id in converge_ids and branch_node_id in self.failed_nodes:

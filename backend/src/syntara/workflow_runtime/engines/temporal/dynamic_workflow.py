@@ -401,7 +401,16 @@ class OrchestratorWorkflow(WorkflowRetryMixin, WorkflowConvergeMixin, WorkflowAp
                 and app_error is not None
                 and app_error.type == "RetryConvergeGateFailure"
             ):
-                self._fail_converge_node(completed_node_id, app_error.message, graph, pending_tasks)
+                # The gate re-recorded its upstream origin when raising, so the
+                # failure can be classified as fan-out-internal or upstream.
+                upstream_failure_id = self._retry_converge_upstream_failures.pop(completed_node_id, None)
+                self._fail_converge_node(
+                    completed_node_id,
+                    app_error.message,
+                    graph,
+                    pending_tasks,
+                    upstream_failure_id=upstream_failure_id,
+                )
                 return
             cof = resolve_continue_on_failure(node, self._runtime_settings)
             self._handle_node_failure(completed_node_id, node_error, graph, pending_tasks, continue_on_failure=cof)
@@ -1737,6 +1746,11 @@ class OrchestratorWorkflow(WorkflowRetryMixin, WorkflowConvergeMixin, WorkflowAp
                 upstream_failure_id,
             )
             if resolved_failure is not None:
+                if upstream_failure_id is not None:
+                    # Keep the origin for the scheduler, which records the failure
+                    # and classifies it as fan-out-internal or upstream when
+                    # applying continue_on_failure.
+                    self._retry_converge_upstream_failures[node_id] = upstream_failure_id
                 raise ApplicationError(resolved_failure, type="RetryConvergeGateFailure", non_retryable=True)
 
         predecessor_results = {}
