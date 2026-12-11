@@ -45,6 +45,7 @@ def _wf(
     wf.loop_state = {}
     wf.loop_body_map = {}
     wf.loop_iteration_results = {}
+    wf._detached_nodes = set()
     wf._loop_bodies = bodies
     graph = MagicMock()
     successors = iterate_successors

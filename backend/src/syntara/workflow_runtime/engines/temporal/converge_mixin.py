@@ -480,6 +480,7 @@ class WorkflowConvergeMixin:
                     and not self._is_selected_retry_path_node(branch_node_id, graph)
                 ):
                     self._detached_nodes.add(branch_node_id)
+            self._abandon_iterating_branch_loops(node_id, graph)
         if cof:
             self._cof_failed_nodes.add(node_id)
             for branch_node_id, converge_ids in self._converge_branch_nodes.items():
@@ -543,6 +544,7 @@ class WorkflowConvergeMixin:
                     and not self._is_selected_retry_path_node(branch_node_id, graph)
                 ):
                     self._detached_nodes.add(branch_node_id)
+            self._abandon_iterating_branch_loops(node_id, graph)
 
         return False
 
@@ -637,3 +639,26 @@ class WorkflowConvergeMixin:
                 workflow.logger.info(f"Converge: predecessor {pred_id} skipped ({reason})")
         for pred_id in newly_skipped:
             self._mark_downstream_as_skipped(pred_id, graph, parallel_section)
+
+    def _abandon_iterating_branch_loops(self, converge_id: str, graph: WorkflowGraph) -> None:
+        """Stop loops still iterating on branches this converge decided without.
+
+        A mid-iteration loop keeps a namespace from its last controller
+        execution, so neither the incomplete-predecessor skip nor the in-flight
+        detach covers it, and body-step completions would keep re-iterating it
+        after its branch lost the race. Marking it skipped stops the re-entry,
+        cancels a still-pending controller task like any other skipped node,
+        and records the loop as skipped once the in-flight body step finishes.
+        """
+        for branch_node_id, converge_ids in self._converge_branch_nodes.items():
+            if (
+                converge_id in converge_ids
+                and branch_node_id not in self.skipped_nodes
+                and graph.get_node(branch_node_id).type == NodeType.LOOP
+                and self._is_loop_still_iterating(branch_node_id)
+                and not self._is_selected_retry_path_node(branch_node_id, graph)
+            ):
+                self.skipped_nodes.add(branch_node_id)
+                workflow.logger.info(
+                    f"Loop {branch_node_id} abandoned mid-iteration (converge {converge_id} decided without its branch)"
+                )
