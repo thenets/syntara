@@ -119,6 +119,22 @@ def _openapi_to_click_type(prop: dict[str, Any]) -> type:
     return _TYPE_MAP.get(prop.get("type", ""), str)
 
 
+def _array_item_schema(prop: dict[str, Any]) -> dict[str, Any] | None:
+    """Return the items schema when ``prop`` describes an array, else None.
+
+    Arrays may be declared directly (``type: "array"``) or nested under ``anyOf``.
+    """
+    if prop.get("type") == "array":
+        items = prop.get("items")
+        return items if isinstance(items, dict) else {}
+    for t in prop.get("anyOf", []):
+        if isinstance(t, dict) and t.get("type") != "null":
+            items = _array_item_schema(t)
+            if items is not None:
+                return items
+    return None
+
+
 def _openapi_default(prop: dict[str, Any], *, is_required: bool) -> Any:
     """Derive the default value for a CLI parameter from the OpenAPI schema."""
     if is_required:
@@ -391,6 +407,13 @@ def _make_command_callback(
             with phase("request.build_query_params"):
                 for qp in query_param_names:
                     val = kwargs.get(qp)
+                    if isinstance(val, tuple):
+                        # Repeated array options arrive as a tuple; pass a list so
+                        # the API client emits one query key per value.
+                        if not val:
+                            continue
+                        api_kwargs[qp] = list(val)
+                        continue
                     if val is not None:
                         api_kwargs[qp] = val
 
@@ -414,8 +437,15 @@ def _make_command_callback(
     return callback
 
 
-def _make_option(opt_name: str, param_type: type, default: Any, help_text: str) -> typer.core.TyperOption:
-    """Build a single Typer option, handling boolean flags."""
+def _make_option(
+    opt_name: str,
+    param_type: type,
+    default: Any,
+    help_text: str,
+    *,
+    multiple: bool = False,
+) -> typer.core.TyperOption:
+    """Build a single Typer option, handling boolean flags and array params."""
     kwargs: dict[str, Any] = {
         "param_decls": [f"--{opt_name}"],
         "type": param_type,
@@ -424,7 +454,9 @@ def _make_option(opt_name: str, param_type: type, default: Any, help_text: str) 
         "required": False,
         "help": help_text,
     }
-    if param_type is bool and default is False:
+    if multiple:
+        kwargs["multiple"] = True
+    if param_type is bool and default is False and not multiple:
         kwargs["is_flag"] = True
         del kwargs["type"]
     return typer.core.TyperOption(**kwargs)
@@ -468,7 +500,13 @@ def _build_query_params(ep: dict[str, Any], used: set[str]) -> list[click.Parame
         desc = qp_info.get("description", qp.replace("_", " ").title())
         desc = desc.replace("\n", " ").strip() or qp.replace("_", " ").title()
         default = _openapi_default(qp_info, is_required=False)
-        params.append(_make_option(opt_name, _openapi_to_click_type(qp_info), default, desc))
+        item_schema = _array_item_schema(qp_info)
+        if item_schema is not None:
+            # Array query params repeat on the command line; Click collects the
+            # repetitions into a tuple via multiple=True.
+            params.append(_make_option(opt_name, _openapi_to_click_type(item_schema), default, desc, multiple=True))
+        else:
+            params.append(_make_option(opt_name, _openapi_to_click_type(qp_info), default, desc))
     return params
 
 
