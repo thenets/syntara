@@ -241,6 +241,88 @@ class TestCronExpressionValidation:
             )
 
 
+def test_rejects_impossible_day_month_combinations() -> None:
+    """Days no selected month ever has must be rejected with a message naming both.
+
+    Per-field range validation only checks 1-31 and 1-12 independently, so a
+    day that no listed month ever has (e.g. day 30 in February) was accepted
+    and produced a schedule that could never fire.
+    """
+    invalid_cases = [
+        ("0 0 30 2 *", "day-of-month 30 never occurs in month 2"),
+        ("0 0 31 2 *", "day-of-month 31 never occurs in month 2"),
+        ("0 0 31 4 *", "day-of-month 31 never occurs in month 4"),
+        ("0 0 31 6 *", "day-of-month 31 never occurs in month 6"),
+        ("0 0 31 4,6,9,11 *", "day-of-month 31 never occurs in month 11"),
+        ("0 0 30-31 2 *", "day-of-month 30 never occurs in month 2"),
+        ("0 0 30/2 2 *", "day-of-month 30 never occurs in month 2"),
+        ("0 0 31 2,4 *", "day-of-month 31 never occurs in month 4"),
+    ]
+    for cron, match in invalid_cases:
+        with pytest.raises((ValidationError, ValueError), match=match):
+            ScheduledTriggerConfig(
+                schedule_type=ScheduleType.CRON,
+                cron=cron,
+            )
+
+
+def test_accepts_feasible_day_month_combinations() -> None:
+    """Combinations that occur in at least one matching month must stay valid."""
+    valid_cases = [
+        "0 0 29 2 *",  # February 29 fires in leap years
+        "0 0 30 4 *",  # 30-day month allows day 30
+        "0 0 31 * *",  # unrestricted month always has a 31-day month
+        "0 0 * 2 *",  # unrestricted day always has day 1
+        "0 0 1,30 2 *",  # day 1 occurs even though day 30 does not
+        "0 0 31 4,7 *",  # July has 31 days
+        "0 0 28-29 2 *",  # range within February's length
+        "0 0 31 */2 *",  # step form still hits a 31-day month
+        "0 0 */15 2 *",  # stepped day hits days 1 and 16
+    ]
+    for cron in valid_cases:
+        config = ScheduledTriggerConfig(
+            schedule_type=ScheduleType.CRON,
+            cron=cron,
+        )
+        assert config.cron == cron
+
+
+def test_restricted_day_of_week_keeps_impossible_day_of_month_valid() -> None:
+    """A restricted day-of-week field keeps an impossible day-of-month valid.
+
+    Standard cron semantics fire when EITHER the day-of-month or the
+    day-of-week matches once both are restricted, so these schedules fire
+    on their day-of-week matches and must not be rejected over the
+    day-of-month values.
+    """
+    valid_cases = [
+        "0 0 30 2 1",  # fires every Monday in February
+        "0 9 31 2 1-5",  # fires every weekday in February
+        "0 0 31 4,6 0",  # fires every Sunday in April and June
+        "0 0 30/2 2 3",  # fires every Wednesday in February
+    ]
+    for cron in valid_cases:
+        config = ScheduledTriggerConfig(
+            schedule_type=ScheduleType.CRON,
+            cron=cron,
+        )
+        assert config.cron == cron
+
+
+def test_step_wildcard_day_of_week_still_rejects_impossible_day_of_month() -> None:
+    """A stepped day-of-week wildcard uses AND semantics, so infeasible days still fail.
+
+    Cron treats a field starting with ``*`` (including ``*/2``) as
+    unrestricted: both the day-of-month AND the day-of-week must match, so
+    day 30 in February never fires even with a step on day-of-week.
+    """
+    with pytest.raises((ValidationError, ValueError), match="day-of-month 30 never occurs in month 2"):
+        ScheduledTriggerConfig(
+            schedule_type=ScheduleType.CRON,
+            cron="0 0 30 2 */2",
+        )
+
+
 class TestTimezoneValidation:
     """Tests for timezone field validation."""
 
