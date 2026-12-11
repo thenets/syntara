@@ -6,6 +6,7 @@ integrating with the Agent Orchestrator service for AI-driven task execution.
 
 from __future__ import annotations
 
+import json
 from typing import Any
 from uuid import UUID
 
@@ -18,6 +19,7 @@ from temporalio.exceptions import ApplicationError, CancelledError
 from syntara.settings.cache.settings_cache import get_runtime_settings
 from syntara.workflow_core.models import ActivityName, NodeType
 from syntara.workflow_core.utils.credential_scrubber import ensure_resolved_credentials_dict
+from syntara.workflow_core.validation import validate_json_schema_definition
 from syntara.workflow_runtime.engines.models import AgenticExecutorParameters
 from syntara.workflow_runtime.engines.temporal import constants
 
@@ -79,6 +81,36 @@ async def _inject_runtime_settings(input_config: dict[str, Any]) -> None:
             raise ValueError(msg)
 
 
+def _resolve_response_schema(response_schema: dict[str, Any] | str | None) -> dict[str, Any] | None:
+    """Normalise ``response_schema`` into a hardened dict, or raise a clear config error.
+
+    A schema can arrive as a JSON-encoded string: saved literally in the
+    workflow definition, or produced by a template expression that resolved
+    to a string. The agent orchestrator only accepts dict schemas, so parse
+    the string here and run it through the same hardening checks ($ref /
+    ReDoS) as the config validator.
+    """
+    if response_schema is None or isinstance(response_schema, dict):
+        return response_schema
+    try:
+        parsed = json.loads(response_schema)
+    except ValueError as e:
+        msg = f"response_schema must be a JSON Schema object or a JSON string containing one; parsing failed: {e}"
+        raise ApplicationError(msg, type="ConfigError", non_retryable=True) from None
+    if not isinstance(parsed, dict):
+        msg = (
+            "response_schema must be a JSON Schema object or a JSON string containing one; "
+            f"got JSON {type(parsed).__name__}"
+        )
+        raise ApplicationError(msg, type="ConfigError", non_retryable=True)
+    try:
+        validate_json_schema_definition(parsed)
+    except ValueError as e:
+        msg = f"response_schema: {e}"
+        raise ApplicationError(msg, type="ConfigError", non_retryable=True) from None
+    return parsed
+
+
 def _build_agent_metadata(
     config: AgenticExecutorParameters,
     input_config: dict[str, Any],
@@ -114,7 +146,7 @@ def _build_agent_metadata(
         agent_metadata["tool_selections"] = config.tool_selections
 
     if config.response_schema:
-        agent_metadata["response_schema"] = config.response_schema
+        agent_metadata["response_schema"] = _resolve_response_schema(config.response_schema)
 
     return agent_metadata
 

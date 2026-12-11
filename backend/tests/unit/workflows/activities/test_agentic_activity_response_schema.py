@@ -214,34 +214,12 @@ class TestAgenticActivityResponseSchema:
         """Test that invalid response_schema is rejected during validation."""
         input_config = {
             "prompt": "Test",
-            "responseSchema": {"type": "object", "properties": {"data": {"$ref": "https://evil.com/schema"}}},
+            "responseSchema": {"type": "object", "properties": {"data": {"$ref": "https://example.com/schema"}}},
         }
 
         with pytest.raises(ApplicationError) as exc_info:
             await execute_agentic_activity(input_config, None, project_id=str(uuid4()))
         assert exc_info.value.type == "ConfigError"
-
-    @pytest.mark.asyncio
-    async def test_response_schema_template_expression(self, mock_agent_client: AsyncMock) -> None:
-        """Test that template expressions bypass validation and are passed through."""
-        template = "${trigger.schema}"
-        input_config = {
-            "prompt": "Use dynamic schema",
-            "responseSchema": template,
-        }
-
-        with (
-            patch(
-                "syntara.workflow_runtime.engines.temporal.activities.agentic_activity.AgentOrchestratorClient"
-            ) as mock_cls,
-            pytest.raises(CompleteAsyncError),
-        ):
-            mock_cls.return_value = mock_agent_client
-            await execute_agentic_activity(input_config, None, project_id=str(uuid4()))
-
-        # Template expressions are passed through to metadata
-        call_kwargs = mock_agent_client.invoke_agent_async.call_args.kwargs
-        assert call_kwargs["metadata"]["response_schema"] == template
 
     @pytest.mark.asyncio
     async def test_response_schema_metadata_order(self, mock_agent_client: AsyncMock) -> None:
@@ -275,3 +253,92 @@ class TestAgenticActivityResponseSchema:
         assert "llm_provider" not in metadata
         assert "response_schema" in metadata
         assert metadata["response_schema"] == schema
+
+
+@pytest.mark.asyncio
+async def test_response_schema_json_string_parsed_to_dict(mock_agent_client: AsyncMock) -> None:
+    """A JSON-encoded response_schema string is parsed and forwarded as a dict."""
+    schema_str = '{"type": "object", "properties": {"hostname": {"type": "string"}}, "required": ["hostname"]}'
+    expected_schema = {
+        "type": "object",
+        "properties": {"hostname": {"type": "string"}},
+        "required": ["hostname"],
+    }
+    input_config = {
+        "prompt": "Extract server info",
+        "responseSchema": schema_str,
+    }
+
+    with (
+        patch(
+            "syntara.workflow_runtime.engines.temporal.activities.agentic_activity.AgentOrchestratorClient"
+        ) as mock_cls,
+        pytest.raises(CompleteAsyncError),
+    ):
+        mock_cls.return_value = mock_agent_client
+        await execute_agentic_activity(input_config, None, project_id=str(uuid4()))
+
+    # The orchestrator only accepts dict schemas, so the string must arrive parsed
+    mock_agent_client.invoke_agent_async.assert_called_once()
+    call_kwargs = mock_agent_client.invoke_agent_async.call_args.kwargs
+    assert call_kwargs["metadata"]["response_schema"] == expected_schema
+
+
+@pytest.mark.asyncio
+async def test_response_schema_unparseable_string_raises_config_error(mock_agent_client: AsyncMock) -> None:
+    """A response_schema string that is not valid JSON fails with a clear config error."""
+    input_config = {
+        "prompt": "Test",
+        "responseSchema": "${trigger.schema}",
+    }
+
+    with (
+        patch(
+            "syntara.workflow_runtime.engines.temporal.activities.agentic_activity.AgentOrchestratorClient"
+        ) as mock_cls,
+        pytest.raises(ApplicationError) as exc_info,
+    ):
+        mock_cls.return_value = mock_agent_client
+        await execute_agentic_activity(input_config, None, project_id=str(uuid4()))
+    assert exc_info.value.type == "ConfigError"
+    assert exc_info.value.non_retryable is True
+    assert "response_schema" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_response_schema_json_string_non_object_raises_config_error(mock_agent_client: AsyncMock) -> None:
+    """A JSON-encoded string that is not a schema object fails with a clear config error."""
+    input_config = {
+        "prompt": "Test",
+        "responseSchema": '["not", "an", "object"]',
+    }
+
+    with (
+        patch(
+            "syntara.workflow_runtime.engines.temporal.activities.agentic_activity.AgentOrchestratorClient"
+        ) as mock_cls,
+        pytest.raises(ApplicationError) as exc_info,
+    ):
+        mock_cls.return_value = mock_agent_client
+        await execute_agentic_activity(input_config, None, project_id=str(uuid4()))
+    assert exc_info.value.type == "ConfigError"
+    assert "response_schema" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_response_schema_json_string_hardened_like_dict(mock_agent_client: AsyncMock) -> None:
+    """A parsed response_schema string gets the same hardening checks as a dict schema."""
+    input_config = {
+        "prompt": "Test",
+        "responseSchema": '{"type": "object", "properties": {"data": {"$ref": "https://example.com/schema"}}}',
+    }
+
+    with (
+        patch(
+            "syntara.workflow_runtime.engines.temporal.activities.agentic_activity.AgentOrchestratorClient"
+        ) as mock_cls,
+        pytest.raises(ApplicationError) as exc_info,
+    ):
+        mock_cls.return_value = mock_agent_client
+        await execute_agentic_activity(input_config, None, project_id=str(uuid4()))
+    assert exc_info.value.type == "ConfigError"
