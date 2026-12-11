@@ -6,10 +6,13 @@ from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
+import pytest
+
 from syntara.authz.services.role_assignment_service import (
     RoleAssignmentService,
     _sort_value_from_row,
 )
+from syntara.core.exceptions import SafeValueError
 from syntara.core.utils.cursor import serialize_sort_value
 
 
@@ -92,11 +95,6 @@ class TestParseSort:
     def test_descending_field(self) -> None:
         field, descending = RoleAssignmentService._parse_sort("-principal_name")
         assert field == "principal_name"
-        assert descending is True
-
-    def test_invalid_field_returns_created_at(self) -> None:
-        field, descending = RoleAssignmentService._parse_sort("nonexistent")
-        assert field == "created_at"
         assert descending is True
 
     def test_principal_type_ascending(self) -> None:
@@ -251,3 +249,9 @@ class TestBuildSortExpr:
         compiled = str(expr.compile())
         assert "DESC" in compiled
         assert "NULLS FIRST" in compiled
+
+
+def test_invalid_field_raises() -> None:
+    """Unknown sort fields must be rejected instead of falling back silently."""
+    with pytest.raises(SafeValueError, match="Invalid sort field"):
+        RoleAssignmentService._parse_sort("nonexistent")

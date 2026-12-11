@@ -27,8 +27,8 @@ from syntara.authz.role_conventions import (
 from syntara.authz.schemas import PolicyListResponse, PolicyRead
 from syntara.core.models import User
 from syntara.core.services.base import BaseService
-from syntara.core.utils.filters import matches_query_param
-from syntara.core.utils.sorting import sort_merged_resources
+from syntara.core.utils.filters import apply_filters, matches_query_param, parse_filters
+from syntara.core.utils.sorting import parse_sort, sort_merged_resources
 
 logger = structlog.stdlib.get_logger(__name__)
 
@@ -350,6 +350,28 @@ class PolicyService(BaseService):
         sort_merged_resources(resp.resources, sort)
         return resp
 
+    def _validate_list_query_params(self, query_params: dict[str, str], sort: str | None) -> None:
+        """Validate query parameters and sort for the policies list endpoint.
+
+        Built-in policies can fill an entire page without a database query,
+        and the shared list-query validation only runs on pages that do query
+        the database, so it is invoked here to reject unknown filter fields,
+        unsupported bracket operators, malformed values and unknown sort
+        fields consistently on every page.
+
+        Raises:
+            SafeValueError: If unknown parameters, invalid sort fields or
+                invalid filter operators/values are found.
+
+        """
+        self._validate_query_params(query_params, Policy)
+        filters = parse_filters(query_params, Policy.__filterable_fields__)
+        if filters:
+            # Building the conditions validates filter values against the
+            # model column types (e.g. ISO 8601 datetimes) without querying.
+            apply_filters(select(Policy), filters, Policy)
+        parse_sort(sort, Policy.__sortable_fields__)
+
     async def list_policies(
         self,
         limit: int = 20,
@@ -367,6 +389,8 @@ class PolicyService(BaseService):
 
         project_eligible = query_params.pop("project_eligible", None) == "true"
         scope_filter = "project" if project_eligible else None
+
+        self._validate_list_query_params(query_params, sort)
 
         all_builtins = self._filter_builtin_policies(query_params, scope_filter=scope_filter)
 
