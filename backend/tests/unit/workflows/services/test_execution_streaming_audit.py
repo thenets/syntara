@@ -2,15 +2,18 @@
 
 # mypy: disable-error-code="attr-defined,method-assign"
 
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import pytest
 
+from syntara.core.websocket.close_codes import NORMAL_CLOSURE
 from syntara.workflows.audit.websocket_connection import (
     WebSocketConnectionAction,
     WebSocketConnectionEvent,
 )
+from syntara.workflows.models.execution import ExecutionStatus
 from syntara.workflows.services.execution_streaming_service import ExecutionStreamingService
 
 EXECUTION_ID = uuid4()
@@ -178,3 +181,106 @@ class TestExecutionStreamingAudit:
 
         disconnected_event = mock_dispatcher.dispatch.call_args_list[1][0][0]
         assert disconnected_event.action == WebSocketConnectionAction.DISCONNECTED
+
+
+_STREAM_HISTORY_EVENTS = [
+    {"type": "initial_snapshot", "event_id": "1-0", "data": {"activities": []}},
+    {"type": "activity_patch", "event_id": "2-0", "data": []},
+    {"type": "final_snapshot", "event_id": "3-0", "data": {"activities": []}},
+]
+
+
+def _make_stream_client_mock(seen_start_ids: list[str | None]) -> AsyncMock:
+    """Create a fake StreamClient holding a finished execution's history.
+
+    Reads from the beginning ("0-0") yield the recorded history ending in the
+    end-of-stream snapshot, while a tail ("$") read yields nothing — the
+    end-of-stream event was published before the client attached.
+    """
+    fake_client = AsyncMock()
+    fake_client.info.return_value = {"exists": True}
+
+    def fake_events(**kwargs: Any) -> Any:  # noqa: ANN401
+        start_id = kwargs.get("start_id")
+        seen_start_ids.append(start_id)
+
+        async def _read() -> Any:  # noqa: ANN401
+            if start_id == "$":
+                return
+            for event in _STREAM_HISTORY_EVENTS:
+                yield event
+
+        return _read()
+
+    fake_client.events = fake_events
+    return fake_client
+
+
+@pytest.mark.asyncio
+@patch("syntara.workflows.services.execution_streaming_service.AuditEventDispatcher")
+async def test_live_connection_to_finished_execution_replays_final_state(
+    mock_dispatcher: MagicMock, mock_websocket: MagicMock
+) -> None:
+    """A live-only client attaching to a finished execution receives the final state.
+
+    The tail position used for live-only reads points past the end-of-stream
+    event of a finished execution, so without a replay the client would wait
+    forever without receiving anything.
+    """
+    service = ExecutionStreamingService(session_factory=MagicMock())
+    service._resolve_workflow_context = AsyncMock(return_value=(WORKFLOW_ID, WORKFLOW_NAME, ExecutionStatus.COMPLETED))
+    seen_start_ids: list[str | None] = []
+
+    with (
+        patch("syntara.core.websocket.base_handler.StreamClient") as mock_stream_client,
+        patch("syntara.core.websocket.base_handler.get_connection_lifecycle_manager") as mock_lifecycle,
+    ):
+        mock_stream_client.return_value.__aenter__.return_value = _make_stream_client_mock(seen_start_ids)
+        mock_stream_client.return_value.__aexit__.return_value = None
+        mock_lifecycle.return_value = MagicMock()
+
+        await service.stream_events_to_websocket(
+            websocket=mock_websocket,
+            execution_id=EXECUTION_ID,
+            replay=None,
+            connection_id="conn-finished",
+        )
+
+    # The read must start at the beginning so the recorded history is delivered
+    assert seen_start_ids == ["0-0"]
+
+    sent_events = [call.args[0] for call in mock_websocket.send_json.call_args_list]
+    assert sent_events, "client received no events for a finished execution"
+    assert sent_events[-1]["type"] == "final_snapshot"
+
+    mock_websocket.close.assert_called_once()
+    assert mock_websocket.close.call_args.kwargs["code"] == NORMAL_CLOSURE
+
+
+@pytest.mark.asyncio
+@patch("syntara.workflows.services.execution_streaming_service.AuditEventDispatcher")
+async def test_live_connection_to_running_execution_reads_from_tail(
+    mock_dispatcher: MagicMock, mock_websocket: MagicMock
+) -> None:
+    """A live-only client on a still-running execution keeps receiving only new events."""
+    service = ExecutionStreamingService(session_factory=MagicMock())
+    service._resolve_workflow_context = AsyncMock(return_value=(WORKFLOW_ID, WORKFLOW_NAME, ExecutionStatus.RUNNING))
+    seen_start_ids: list[str | None] = []
+
+    with (
+        patch("syntara.core.websocket.base_handler.StreamClient") as mock_stream_client,
+        patch("syntara.core.websocket.base_handler.get_connection_lifecycle_manager") as mock_lifecycle,
+    ):
+        mock_stream_client.return_value.__aenter__.return_value = _make_stream_client_mock(seen_start_ids)
+        mock_stream_client.return_value.__aexit__.return_value = None
+        mock_lifecycle.return_value = MagicMock()
+
+        await service.stream_events_to_websocket(
+            websocket=mock_websocket,
+            execution_id=EXECUTION_ID,
+            replay=None,
+            connection_id="conn-running",
+        )
+
+    assert seen_start_ids == ["$"]
+    mock_websocket.send_json.assert_not_called()
