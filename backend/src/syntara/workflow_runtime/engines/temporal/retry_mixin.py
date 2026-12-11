@@ -704,6 +704,12 @@ class WorkflowRetryMixin:
         downstream nodes. In earlier iterations those rows already ran and must be
         restored, or the retry repeats their side effects before reaching the
         failed iteration.
+
+        The exception is a selected step's own failed occurrences. Under
+        continue_on_failure a loop keeps iterating past a body failure, so one
+        selected step can hold several failed rows. Each of them is an occurrence
+        the caller selected: re-running it is the point of the retry, while
+        restoring it would copy the stale failure over unchanged.
         """
         node_loop_chain = self._loop_ancestor_chain(node_id)
         if not node_loop_chain:
@@ -712,6 +718,10 @@ class WorkflowRetryMixin:
             node_id, getattr(self, "loop_body_map", {}), getattr(self, "node_control_data", {})
         )
         for target_id, failure_paths in getattr(self, "_retry_selected_failure_paths", {}).items():
+            if target_id == node_id and node_path in failure_paths:
+                # This row is itself a selected failed occurrence, not an earlier
+                # iteration of one: it must re-execute.
+                return False
             target_loop_chain = self._loop_ancestor_chain(target_id)
             if target_loop_chain[: len(node_loop_chain)] != node_loop_chain:
                 continue
