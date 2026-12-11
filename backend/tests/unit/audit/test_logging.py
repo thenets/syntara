@@ -51,6 +51,34 @@ class TestConfigureAuditLogging:
         audit_log = logging.getLogger(AUDIT_LOGGER_NAME)
         assert audit_log.propagate is False
 
+    def test_emits_info_when_root_at_warning(self) -> None:
+        """INFO audit events pass the logger's own level check when root is at WARNING.
+
+        A NOTSET logger level means "inherit from root", so with the application
+        configured at WARNING the outbox worker's audit_logger.info() calls would
+        be dropped before reaching the stdout handler. The audit logger must
+        carry an explicit low level so it never inherits the application level.
+        """
+        import io
+
+        root_logger = logging.getLogger()
+        original_level = root_logger.level
+
+        try:
+            root_logger.setLevel(logging.WARNING)
+
+            with patch("sys.stderr", new=io.StringIO()) as mock_stderr:
+                configure_audit_logging()
+
+                audit_log = logging.getLogger(AUDIT_LOGGER_NAME)
+                assert audit_log.isEnabledFor(logging.INFO)
+                audit_log.info("audit_event_info")
+
+                output = mock_stderr.getvalue()
+                assert "audit_event_info" in output
+        finally:
+            root_logger.setLevel(original_level)
+
     def test_emits_at_all_levels(self) -> None:
         """Audit events emit regardless of root logger level."""
         import io
