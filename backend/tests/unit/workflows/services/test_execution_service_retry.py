@@ -16,6 +16,7 @@ from syntara.workflow_runtime.engines.temporal.services.temporal_execution_servi
 from syntara.workflows.exceptions import (
     ExecutionNotFoundError,
     ExecutionNotRetryableError,
+    ExecutionNotRetryableFromFailureError,
 )
 from syntara.workflows.models.activity_execution import ActivityExecution, ActivityStatus
 from syntara.workflows.models.execution import Execution, ExecutionMode, ExecutionStatus
@@ -225,6 +226,41 @@ class TestRetryExecution:
 
         assert exc_info.value.execution_id == execution.id
         assert "test" in exc_info.value.reason
+
+    @pytest.mark.asyncio
+    async def test_retry_from_failure_test_mode_rejected(self) -> None:
+        """Retry-from-failure rejects a test run the same way as a full retry."""
+        execution = _make_execution(ExecutionStatus.FAILED, mode=ExecutionMode.TEST)
+        version = _make_version(execution.workflow_version_id)
+
+        execution_result = Mock()
+        execution_result.one_or_none.return_value = execution
+        failed_result = Mock()
+        failed_result.all.return_value = []
+        completed_result = Mock()
+        completed_result.all.return_value = []
+        version_result = Mock()
+        version_result.one_or_none.return_value = version
+
+        mock_session = Mock(spec=AsyncSession)
+        mock_session.exec = AsyncMock(side_effect=[execution_result, failed_result, completed_result, version_result])
+        mock_user = Mock(spec=User)
+
+        service = ExecutionService(
+            session=mock_session,
+            user=mock_user,
+            temporal_service=None,
+        )
+
+        with (
+            patch.object(service, "_record_retry_request") as mock_record,
+            pytest.raises(ExecutionNotRetryableFromFailureError) as exc_info,
+        ):
+            await service.retry_from_failure(execution.id, [])
+
+        assert exc_info.value.execution_id == execution.id
+        assert "test executions cannot be retried" in exc_info.value.reason
+        mock_record.assert_called_once_with("from_failure", "rejected")
 
     @pytest.mark.asyncio
     async def test_retry_execution_without_temporal(self) -> None:

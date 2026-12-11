@@ -9,7 +9,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from syntara.workflows.exceptions import ExecutionNotFoundError
 from syntara.workflows.models.activity_execution import ActivityStatus
-from syntara.workflows.models.execution import ExecutionStatus
+from syntara.workflows.models.execution import ExecutionMode, ExecutionStatus
 from syntara.workflows.services.retry_validation import (
     collect_downstream_node_ids,
     validate_retry_from_failure,
@@ -86,10 +86,11 @@ def _mock_session(*results: tuple[Any, str]) -> AsyncSession:
     return session
 
 
-def _make_execution(status: ExecutionStatus) -> Mock:
+def _make_execution(status: ExecutionStatus, mode: ExecutionMode = ExecutionMode.STANDARD) -> Mock:
     execution = Mock()
     execution.id = uuid4()
     execution.status = status
+    execution.mode = mode
     execution.workflow_version_id = uuid4()
     return execution
 
@@ -145,6 +146,21 @@ async def test_validate_retry_rejects_non_retryable_state() -> None:
     verdict = await validate_retry_from_failure(session, execution.id, ["step_2"])
     assert verdict.eligible is False
     assert "completed" in (verdict.reason or "")
+
+
+@pytest.mark.asyncio
+async def test_validate_retry_rejects_test_mode_execution() -> None:
+    """Test runs are never retryable, whatever their status or selection."""
+    execution = _make_execution(ExecutionStatus.FAILED, mode=ExecutionMode.TEST)
+    session = _mock_session(
+        (execution, "one"),
+        ([_make_activity("step_2")], "all"),
+        ([], "all"),
+        (_make_version(1), "one"),
+    )
+    verdict = await validate_retry_from_failure(session, execution.id, ["step_2"])
+    assert verdict.eligible is False
+    assert verdict.reason == "test executions cannot be retried"
 
 
 @pytest.mark.asyncio
