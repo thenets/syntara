@@ -49,6 +49,82 @@ def _exec_results(*results: object, users: object = ()) -> object:
     return _next
 
 
+@pytest.mark.asyncio
+async def test_create_execution_fails_when_workflow_row_missing_after_validation() -> None:
+    """A workflow deleted after validation fails with not-found and no Temporal start.
+
+    While an execution starts, the workflow row is re-read with a locking
+    read. A delete that committed between the validation and the start
+    must make the request fail with a due not-found error instead of
+    starting a Temporal workflow that would never get an execution row.
+    """
+    mock_session = Mock(spec=AsyncSession)
+    mock_temporal = Mock()
+
+    workflow_id = uuid4()
+    version_id = uuid4()
+    user_id = uuid4()
+
+    workflow = Mock(spec=Workflow)
+    workflow.id = workflow_id
+    workflow.name = "test-workflow"
+    workflow.is_enabled = True
+    workflow.project_id = uuid4()
+
+    workflow_version = Mock(spec=WorkflowVersion)
+    workflow_version.id = version_id
+    workflow_version.version = 1
+    workflow_version.schema_version = "2.1.0"
+    workflow_version.workflow_definition = {
+        "schema_version": "2.1.0",
+        "triggers": [{"id": "trigger_1", "type": NodeType.MANUAL_TRIGGER, "parameters": {}}],
+        "nodes": [],
+        "edges": [],
+    }
+
+    mock_result = Mock()
+    mock_result.first = Mock(return_value=(workflow, workflow_version))
+    mock_session.exec = AsyncMock(return_value=mock_result)
+    # The locking re-read finds no row: a concurrent delete committed first.
+    mock_session.get = AsyncMock(return_value=None)
+    mock_session.scalar = AsyncMock(return_value=0)
+    mock_session.add = Mock()
+    mock_session.commit = AsyncMock()
+
+    temporal_result = Mock()
+    temporal_result.execution_id = str(uuid4())
+    temporal_result.temporal_workflow_id = "exec-gone-workflow"
+    temporal_result.temporal_run_id = "run-gone-workflow"
+    mock_temporal.start_workflow = AsyncMock(return_value=temporal_result)
+    mock_temporal.cancel_workflow = AsyncMock()
+
+    mock_user = Mock(spec=User)
+    mock_user.id = user_id
+    mock_user.display_name = "Test User"
+    service = ExecutionService(session=mock_session, user=mock_user, temporal_service=mock_temporal)
+
+    with (
+        patch(
+            "syntara.workflows.services.execution_service.resolve_user_display_name",
+            new_callable=AsyncMock,
+            return_value="Author",
+        ),
+        patch.object(service, "_to_read", new_callable=AsyncMock),
+        pytest.raises(WorkflowNotFoundError) as exc_info,
+    ):
+        await service.create_execution(
+            workflow_id=workflow_id,
+            input_data={},
+            trigger_node_id="trigger_1",
+        )
+
+    assert str(workflow_id) in str(exc_info.value)
+    mock_temporal.start_workflow.assert_not_awaited()
+    mock_temporal.cancel_workflow.assert_not_awaited()
+    mock_session.add.assert_not_called()
+    mock_session.get.assert_awaited_once_with(Workflow, workflow_id, with_for_update=True, populate_existing=True)
+
+
 class TestExecutionServiceBase:
     """Base test class with helper methods for ExecutionService tests."""
 

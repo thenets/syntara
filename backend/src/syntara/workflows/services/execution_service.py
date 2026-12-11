@@ -392,7 +392,25 @@ class ExecutionService(UserReferenceResolverMixin, BaseService):
         Shared by create_execution, retry_execution, and retry_from_failure to
         avoid duplication. Starts Temporal first, then creates the DB record.
         On DB commit failure, attempts to cancel the orphaned Temporal workflow.
+
+        The workflow row is locked (SELECT ... FOR UPDATE) before anything
+        else so a concurrent workflow delete cannot interleave: the delete
+        either waits until the execution row is committed and then sees it
+        as active, or commits first and this start fails with a not-found
+        error instead of inserting an execution row for a deleted workflow.
         """
+        # Lock the workflow row for the rest of this transaction. populate_existing
+        # is required so the locking read is issued even when this session already
+        # holds the workflow object from an earlier (unlocked) validation query.
+        locked_workflow = await self.session.get(
+            Workflow,
+            workflow.id,
+            with_for_update=True,
+            populate_existing=True,
+        )
+        if locked_workflow is None:
+            raise WorkflowNotFoundError(workflow.id)
+
         # Enforce application-level concurrency cap before touching Temporal.
         # Uses a DB count of non-terminal executions — accurate across API server
         # restarts and cheaper than a Temporal round-trip.

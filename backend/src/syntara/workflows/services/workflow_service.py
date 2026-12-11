@@ -1720,6 +1720,12 @@ class WorkflowService(UserReferenceResolverMixin, BaseService):
 
         Versions and executions are cascade-deleted via DB FK (ondelete=CASCADE).
 
+        The workflow row is locked (SELECT ... FOR UPDATE) before the
+        active-execution count and held until the delete commits, so an
+        execution starting concurrently either commits its execution row
+        first (the count sees it and this delete fails with a conflict) or
+        waits for the delete to finish.
+
         Args:
             workflow_id: UUID of workflow to delete
 
@@ -1729,7 +1735,7 @@ class WorkflowService(UserReferenceResolverMixin, BaseService):
             WorkflowHasActiveExecutionsError: If workflow has non-terminal executions
 
         """
-        workflow = await self.get_workflow_by_id(workflow_id)
+        workflow = await self._get_workflow_for_update(workflow_id)
 
         if workflow.is_builtin:
             raise BuiltinWorkflowDeleteError(workflow.name)
