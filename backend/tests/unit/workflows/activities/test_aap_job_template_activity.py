@@ -1542,6 +1542,21 @@ class TestBuildLaunchBody:
 
         assert body["extra_vars"] == {"key": "value"}
 
+    def test_diff_mode_false_sent_and_unset_omitted(self) -> None:
+        """Should include diff_mode=False in body (explicit override) and omit it when unset."""
+        from syntara.workflow_runtime.engines.models import AAPJobTemplateExecutorParameters
+        from syntara.workflow_runtime.engines.temporal.activities.aap_job_template_activity import _build_launch_body
+
+        config_false = AAPJobTemplateExecutorParameters(job_template_id=1, diff_mode=False)
+        body_false = _build_launch_body(config_false, inventory_id=None)
+
+        assert body_false["diff_mode"] is False
+
+        config_unset = AAPJobTemplateExecutorParameters(job_template_id=1)
+        body_unset = _build_launch_body(config_unset, inventory_id=None)
+
+        assert "diff_mode" not in body_unset
+
     def test_includes_all_fields_when_provided(self) -> None:
         """Should include all fields when provided with truthy values."""
         from syntara.workflow_core.models import AAPJobType, AAPVerbosity
