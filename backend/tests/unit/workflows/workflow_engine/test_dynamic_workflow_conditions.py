@@ -23,7 +23,10 @@ from tests.unit.workflows.workflow_engine.conftest import init_workflow_runtime
 def _mock_temporal_workflow() -> Generator[MagicMock]:
     """Mock the Temporal workflow module to avoid 'Not in workflow event loop' errors."""
     mock_logger = MagicMock()
-    with patch("syntara.workflow_runtime.engines.temporal.dynamic_workflow.workflow") as mock_wf:
+    with (
+        patch("syntara.workflow_runtime.engines.temporal.dynamic_workflow.workflow") as mock_wf,
+        patch("syntara.workflow_runtime.engines.temporal.converge_mixin.workflow", mock_wf),
+    ):
         mock_wf.logger = mock_logger
         mock_wf.info.return_value = MagicMock(workflow_id="test-wf-id")
         yield mock_wf
@@ -101,6 +104,32 @@ def _build_shared_successor_graph(node_type: str, port_a: str, port_b: str) -> W
     backend.add_edge("branch_node", "shared", {"from_port": port_a})
     backend.add_edge("branch_node", "shared", {"from_port": port_b})
     backend.add_edge("shared", "shared_downstream", None)
+    return WorkflowGraph(backend)
+
+
+def _build_condition_converge_graph(converge_parameters: dict[str, Any] | None = None) -> WorkflowGraph:
+    """Build a fan-out where a fast branch and a condition both feed one converge.
+
+    trigger -> fast_branch ----------> converge -> after_join
+    trigger -> cond --true--> true_node -> converge
+                 --false--> (no successor)
+
+    The fast branch and the condition run concurrently, so the fast branch can
+    reach the converge while the condition branch is still unresolved.
+    """
+    backend = InMemoryGraphBackend()
+    backend.add_node("trigger", {"id": "trigger", "type": "manual_trigger", "parameters": {}})
+    backend.add_node("fast_branch", {"id": "fast_branch", "type": "script_python", "parameters": {}})
+    backend.add_node("cond", {"id": "cond", "type": "condition", "parameters": {"expr": "true"}})
+    backend.add_node("true_node", {"id": "true_node", "type": "script_python", "parameters": {}})
+    backend.add_node("converge", {"id": "converge", "type": "converge", "parameters": converge_parameters or {}})
+    backend.add_node("after_join", {"id": "after_join", "type": "script_python", "parameters": {}})
+    backend.add_edge("trigger", "fast_branch", None)
+    backend.add_edge("trigger", "cond", None)
+    backend.add_edge("fast_branch", "converge", None)
+    backend.add_edge("cond", "true_node", {"from_port": "true"})
+    backend.add_edge("true_node", "converge", None)
+    backend.add_edge("converge", "after_join", None)
     return WorkflowGraph(backend)
 
 
@@ -268,6 +297,66 @@ class TestSharedSuccessorAcrossBranches:
         assert "shared" in pending
         assert "shared" not in wf.skipped_nodes
         assert "shared_downstream" not in wf.skipped_nodes
+
+
+class TestConvergeAfterBranchSkip:
+    """A converge gated on a branch that gets skipped must be re-evaluated.
+
+    The fast branch predecessor completes before the condition routes, so the
+    converge gate is first seen waiting on the condition branch. When the
+    condition then routes away from that branch, its nodes are marked skipped
+    and the gate must be resolved from the completed branch: the converge (and
+    its downstream) executes instead of being stranded for the final
+    unreachable-node pass.
+    """
+
+    def test_converge_scheduled_when_waiting_branch_is_skipped(self) -> None:
+        """Skipping the unresolved branch releases an ALL-strategy converge."""
+        wf = _make_workflow()
+        graph = _build_condition_converge_graph()
+        wf.resolver.set_namespace("trigger", {})
+        wf.resolver.set_namespace("fast_branch", {"status": "success"})
+        wf.resolver.set_namespace("cond", {"result": False})
+        wf.node_control_data["cond"] = {"next_port": "false"}
+        pending: dict[str, asyncio.Task[Any]] = {}
+
+        _run_schedule_successors(wf, "cond", graph, pending)
+
+        assert "true_node" in wf.skipped_nodes
+        assert "converge" in pending
+        assert "converge" not in wf.skipped_nodes
+        assert "converge" not in wf.failed_nodes
+        assert "after_join" not in wf.skipped_nodes
+
+    def test_any_strategy_converge_scheduled_when_waiting_branch_is_skipped(self) -> None:
+        """Skipping the unresolved branch releases an ANY-strategy converge."""
+        wf = _make_workflow()
+        graph = _build_condition_converge_graph(converge_parameters={"strategy": "any", "n_required": 1})
+        wf.resolver.set_namespace("trigger", {})
+        wf.resolver.set_namespace("fast_branch", {"status": "success"})
+        wf.resolver.set_namespace("cond", {"result": False})
+        wf.node_control_data["cond"] = {"next_port": "false"}
+        pending: dict[str, asyncio.Task[Any]] = {}
+
+        _run_schedule_successors(wf, "cond", graph, pending)
+
+        assert "converge" in pending
+        assert "converge" not in wf.skipped_nodes
+
+    def test_converge_still_waits_when_other_predecessor_not_completed(self) -> None:
+        """With no completed branch the gate must keep waiting, not release."""
+        wf = _make_workflow()
+        graph = _build_condition_converge_graph()
+        wf.resolver.set_namespace("trigger", {})
+        wf.resolver.set_namespace("cond", {"result": False})
+        wf.node_control_data["cond"] = {"next_port": "false"}
+        pending: dict[str, asyncio.Task[Any]] = {}
+
+        _run_schedule_successors(wf, "cond", graph, pending)
+
+        assert "true_node" in wf.skipped_nodes
+        assert "converge" not in pending
+        assert "converge" not in wf.skipped_nodes
 
 
 # ---------------------------------------------------------------------------

@@ -1019,7 +1019,7 @@ class OrchestratorWorkflow(WorkflowRetryMixin, WorkflowConvergeMixin, WorkflowAp
 
         # Handle branch skipping for control-flow nodes
         if from_port and completed_node.type in (NodeType.CONDITION, NodeType.APPROVAL, NodeType.SWITCH):
-            self._skip_non_taken_branches(completed_node_id, from_port, graph)
+            self._skip_non_taken_branches(completed_node_id, from_port, graph, pending_tasks)
 
         # Stop after nodes: return after branch-skipping but before scheduling successors
         if completed_node_id in self.stop_after_nodes:
@@ -1062,6 +1062,7 @@ class OrchestratorWorkflow(WorkflowRetryMixin, WorkflowConvergeMixin, WorkflowAp
         condition_node_id: str,
         taken_port: str,
         graph: WorkflowGraph,
+        pending_tasks: dict[str, asyncio.Task[Any]],
     ) -> None:
         """Mark successors on non-taken condition branches as skipped."""
         workflow.logger.info(f"Condition node {condition_node_id} routing via port: {taken_port}")
@@ -1080,6 +1081,9 @@ class OrchestratorWorkflow(WorkflowRetryMixin, WorkflowConvergeMixin, WorkflowAp
                         f"Node {skipped_successor} marked as skipped (on non-taken port '{edge_port}')"
                     )
                     self._mark_downstream_as_skipped(skipped_successor, graph)
+                    # A gate waiting on this branch has no completion event to
+                    # re-check it, so resolve any converge it was feeding.
+                    self._check_converges_after_branch_skip(skipped_successor, graph, pending_tasks)
 
     def _setup_loop_namespace(self, loop_node_id: str) -> None:
         """Set up the loop namespace with current iteration data."""
