@@ -674,36 +674,38 @@ class TestAAPJobTemplatePollResilience:
     @pytest.mark.asyncio
     @patch("temporalio.activity.is_cancelled", return_value=False)
     @patch("temporalio.activity.heartbeat")
-    async def test_poll_failure_consecutive_cap_message(
+    async def test_poll_survives_transient_error_burst_within_timeout(
         self,
         mock_heartbeat: object,
         mock_is_cancelled: object,
         override_settings: Callable[..., AbstractContextManager[object]],
         aap_settings_overrides: dict[str, object],
     ) -> None:
-        """Test that persistent poll errors trigger the consecutive error cap before timeout."""
+        """Test that a burst of transient poll errors is absorbed and the activity completes."""
         launch_response = create_http_response(200, {"id": 123, "url": "/api/v2/jobs/123/"})
 
-        # Every poll returns 503 — the consecutive error cap (5) should fire
-        # before the generous timeout (3600s) expires.
+        # A brief controller outage: 8 consecutive failed polls, then the
+        # controller recovers — all within the generous timeout (3600s).
         poll_error = httpx.HTTPStatusError(
             "503 Service Unavailable",
             request=httpx.Request("GET", "http://test"),
             response=httpx.Response(503),
         )
+        poll_responses: list[httpx.Response | httpx.HTTPStatusError] = [poll_error] * 8 + [create_job_status_response()]
 
         with (
             override_settings(**aap_settings_overrides),
             patch("httpx.AsyncClient.post", new_callable=AsyncMock, return_value=launch_response),
-            patch("httpx.AsyncClient.get", new_callable=AsyncMock, side_effect=poll_error),
+            patch("httpx.AsyncClient.get", new_callable=AsyncMock) as mock_get,
         ):
+            mock_get.side_effect = poll_responses
             activity_config = build_activity_config(job_template_id=42)
             activity_config[constants.ENGINE_TIMEOUT_SECONDS_KEY] = 3600
 
-            with pytest.raises(ApplicationError) as exc_info:
-                await execute_aap_job_template_activity(activity_config, None)
-            assert "launched successfully but unable to determine completion status" in str(exc_info.value)
-            assert "polling failed 5 consecutive times" in str(exc_info.value)
+            result = await execute_aap_job_template_activity(activity_config, None)
+
+        assert result["output"]["job_status"] == "successful"
+        assert mock_get.call_count == len(poll_responses)
 
     @pytest.mark.asyncio
     @patch("temporalio.activity.is_cancelled", return_value=False)
