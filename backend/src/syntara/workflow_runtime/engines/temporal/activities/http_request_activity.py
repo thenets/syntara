@@ -212,10 +212,16 @@ async def execute_http_request_activity(
                 non_retryable=not is_retryable_http_status(response.status_code),
             )
 
-        # Try to parse JSON response
-        try:
-            body_data = response.json()
-        except Exception:  # noqa: BLE001
+        # Parse JSON only when the Content-Type says the body is JSON; other
+        # bodies (e.g. text/plain) must round-trip verbatim, since re-parsing
+        # would alter values like version numbers or high-precision decimals.
+        media_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        if media_type == "application/json" or media_type.endswith("+json"):
+            try:
+                body_data = response.json()
+            except Exception:  # noqa: BLE001
+                body_data = response.text
+        else:
             body_data = response.text
 
         output = HttpRequestOutput(

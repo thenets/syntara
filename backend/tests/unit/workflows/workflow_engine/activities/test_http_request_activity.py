@@ -4,6 +4,7 @@ from collections.abc import Generator
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 from temporalio.exceptions import ApplicationError
 
@@ -196,6 +197,56 @@ class TestExecuteHttpRequestActivitySuccess:
             "keep": "yes",
             "page": "1",
         }
+
+
+class TestNonJsonBodyKeptVerbatim:
+    """Non-JSON response bodies must round-trip unchanged (no JSON re-interpretation)."""
+
+    @staticmethod
+    def _real_text_response(text: str, content_type: str) -> httpx.Response:
+        """Build a real httpx.Response so .json()/.text behave as in production."""
+        return httpx.Response(200, text=text, headers={"content-type": content_type})
+
+    @pytest.mark.asyncio
+    async def test_text_plain_version_number_round_trips_unchanged(self) -> None:
+        """A text/plain body like a version string must not become a float."""
+        resp = self._real_text_response("1.10", "text/plain")
+        with patch("httpx.AsyncClient.request", new_callable=AsyncMock, return_value=resp):
+            result = await execute_http_request_activity(VALID_CONFIG, None)
+        assert result["output"]["body"] == "1.10"
+
+    @pytest.mark.asyncio
+    async def test_text_plain_long_decimal_round_trips_unchanged(self) -> None:
+        """A high-precision decimal in text/plain must keep every digit."""
+        body = "12345678901234567890123456789012345678"
+        resp = self._real_text_response(body, "text/plain; charset=utf-8")
+        with patch("httpx.AsyncClient.request", new_callable=AsyncMock, return_value=resp):
+            result = await execute_http_request_activity(VALID_CONFIG, None)
+        assert result["output"]["body"] == body
+
+    @pytest.mark.asyncio
+    async def test_json_content_type_body_still_parses(self) -> None:
+        """An application/json body is still parsed into a dict."""
+        resp = self._real_text_response('{"result": "ok"}', "application/json")
+        with patch("httpx.AsyncClient.request", new_callable=AsyncMock, return_value=resp):
+            result = await execute_http_request_activity(VALID_CONFIG, None)
+        assert result["output"]["body"] == {"result": "ok"}
+
+    @pytest.mark.asyncio
+    async def test_json_suffix_content_type_body_parses(self) -> None:
+        """A structured-JSON media type (application/…+json) is still parsed."""
+        resp = self._real_text_response('{"count": 1}', "application/vnd.api+json; charset=utf-8")
+        with patch("httpx.AsyncClient.request", new_callable=AsyncMock, return_value=resp):
+            result = await execute_http_request_activity(VALID_CONFIG, None)
+        assert result["output"]["body"] == {"count": 1}
+
+    @pytest.mark.asyncio
+    async def test_malformed_json_with_json_content_type_falls_back_to_text(self) -> None:
+        """Malformed JSON behind an application/json Content-Type falls back to text."""
+        resp = self._real_text_response("{not json", "application/json")
+        with patch("httpx.AsyncClient.request", new_callable=AsyncMock, return_value=resp):
+            result = await execute_http_request_activity(VALID_CONFIG, None)
+        assert result["output"]["body"] == "{not json"
 
 
 class TestResolveHttpxParams:
