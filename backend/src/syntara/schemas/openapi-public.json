@@ -50673,8 +50673,7 @@
         "title": "ExecutionCreate",
         "description": "Schema for creating a new execution (POST /executions).\n\nExcludes auto-generated fields: id, created_at, created_by (set by backend).",
         "required": [
-          "workflow_id",
-          "trigger_node_id"
+          "workflow_id"
         ],
         "properties": {
           "workflow_id": {
@@ -50690,9 +50689,16 @@
             "description": "Input data for workflow execution"
           },
           "trigger_node_id": {
-            "type": "string",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Trigger Node Id",
-            "description": "Trigger node ID to start from"
+            "description": "Trigger node ID to start from; defaults to the first manual trigger when omitted"
           },
           "use_published": {
             "type": "boolean",

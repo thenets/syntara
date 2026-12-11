@@ -524,9 +524,9 @@ export interface components {
       }
       /**
        * Trigger Node Id
-       * @description Trigger node ID to start from
+       * @description Trigger node ID to start from; defaults to the first manual trigger when omitted
        */
-      trigger_node_id: string
+      trigger_node_id?: string | null
       /**
        * Use Published
        * @description If true, run the published version instead of the current version

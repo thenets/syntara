@@ -34565,7 +34565,6 @@ components:
         Excludes auto-generated fields: id, created_at, created_by (set by backend).
       required:
         - workflow_id
-        - trigger_node_id
       properties:
         workflow_id:
           type: string
@@ -34578,9 +34577,11 @@ components:
           title: Input Data
           description: Input data for workflow execution
         trigger_node_id:
-          type: string
+          anyOf:
+            - type: string
+            - type: 'null'
           title: Trigger Node Id
-          description: Trigger node ID to start from
+          description: Trigger node ID to start from; defaults to the first manual trigger when omitted
         use_published:
           type: boolean
           title: Use Published
