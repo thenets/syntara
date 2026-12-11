@@ -1573,13 +1573,19 @@ class WorkflowService(UserReferenceResolverMixin, BaseService):
         workflow.updated_by = self.user.id
 
         webhook_service = WebhookTriggerService(self.session, self.user)
-        if published_version:
-            await self._sync_all_trigger_types(
-                webhook_service,
-                workflow.id,
-                published_version.workflow_definition,
-                is_enabled=False,
-            )
+        # Sync against an empty definition so every existing trigger row is
+        # deleted instead of being kept disabled. A kept row would still
+        # hold its unique (trigger_type, webhook_path) slot, blocking any
+        # other workflow from claiming that path, and syncing a real
+        # definition could feed nodes that were never part of what was
+        # published. Lookup filters on is_enabled anyway, and publishing
+        # re-creates the rows from the newly published definition.
+        await self._sync_all_trigger_types(
+            webhook_service,
+            workflow.id,
+            {},
+            is_enabled=False,
+        )
 
         try:
             await self.session.commit()

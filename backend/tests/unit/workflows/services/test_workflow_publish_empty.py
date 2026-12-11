@@ -372,6 +372,66 @@ class TestUnpublishWorkflow:
         assert result.is_enabled is False
 
     @pytest.mark.asyncio
+    async def test_unpublish_syncs_empty_trigger_definition(self, mock_service: WorkflowService) -> None:
+        """Unpublish syncs trigger rows against an empty definition.
+
+        The unique index on (trigger_type, webhook_path) is not partial, so a
+        row kept disabled after unpublish still holds its path slot and any
+        other workflow claiming that path gets a 409 conflict. Syncing an
+        empty definition makes the sync delete every existing row for the
+        workflow, releasing the paths. The published definition must not be
+        passed here: it can be older than later drafts, and draft nodes that
+        never had rows would fall into the validate-and-insert branch.
+        Publishing re-creates the rows from the newly published definition.
+        """
+        workflow_id = uuid4()
+        mock_workflow = MagicMock()
+        mock_workflow.id = workflow_id
+        mock_workflow.is_builtin = False
+        mock_workflow.published_version_id = uuid4()
+        mock_workflow.name = "test-wf"
+        mock_workflow.project_id = uuid4()
+
+        mock_published = MagicMock()
+        mock_published.version = 3
+        mock_published.workflow_definition = {
+            "triggers": [
+                {
+                    "id": "t1",
+                    "type": "webhook_trigger",
+                    "parameters": {"webhook_path": "claimed-path"},
+                }
+            ],
+        }
+
+        webhook_instance = MagicMock()
+        webhook_instance.sync_webhook_triggers = AsyncMock(return_value=[])
+
+        with (
+            patch.object(mock_service, "_get_workflow_for_update", new_callable=AsyncMock, return_value=mock_workflow),
+            patch.object(mock_service.session, "get", new_callable=AsyncMock, return_value=mock_published),
+            patch.object(mock_service.session, "commit", new_callable=AsyncMock),
+            patch("syntara.workflows.services.workflow_service.AuditEventDispatcher"),
+            patch("syntara.workflows.services.workflow_service.WebhookTriggerService", return_value=webhook_instance),
+            patch(
+                "syntara.workflows.services.workflow_service.ScheduledTriggerService",
+                return_value=MagicMock(
+                    get_client=AsyncMock(),
+                    delete_triggers_for_workflow=AsyncMock(),
+                ),
+            ),
+        ):
+            await mock_service.unpublish_workflow(workflow_id)
+            await _finish_background_deletes()
+
+        # One sync per trigger type, each against an empty definition.
+        assert webhook_instance.sync_webhook_triggers.await_count == 2
+        for call in webhook_instance.sync_webhook_triggers.call_args_list:
+            assert call.kwargs["workflow_id"] == workflow_id
+            assert call.kwargs["workflow_definition"] == {}
+            assert call.kwargs["is_enabled"] is False
+
+    @pytest.mark.asyncio
     async def test_publish_without_name_preserves_existing(self, mock_service: WorkflowService) -> None:
         """Publish without name kwarg does not overwrite existing version name."""
         workflow_id = uuid4()
