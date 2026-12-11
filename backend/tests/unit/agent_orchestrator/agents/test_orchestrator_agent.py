@@ -325,6 +325,48 @@ class TestOrchestratorAgentPromptFormatting:
         assert "## Best Practices" in enhanced_prompt
         assert "Deployment tools documentation" in enhanced_prompt
 
+    def test_orchestrator_formats_documents_readably(self) -> None:
+        """Test assembled documents render as readable multi-line content."""
+        # Arrange
+        orchestrator = OrchestratorAgent(MagicMock())
+        payload = {
+            "documents": [
+                {
+                    "content": "First line of the notes.\nSecond line of the notes.",
+                    "filename": "notes.txt",
+                    "file_id": "11111111-1111-1111-1111-111111111111",
+                    "source_type": "uploaded_file",
+                    "relevancy_score": 0.9,
+                },
+                {
+                    "content": "Compressed summary content",
+                    "file_id": "22222222-2222-2222-2222-222222222222",
+                    "source_type": "compressed",
+                    "relevancy_score": 0.5,
+                },
+            ],
+            "compression_applied": True,
+        }
+
+        # Act
+        prompt = orchestrator._format_context_prompt("Summarize my files", payload)
+
+        # Assert
+        # Document content appears verbatim with newlines preserved, not repr'd
+        assert "First line of the notes.\nSecond line of the notes." in prompt
+        assert "Compressed summary content" in prompt
+
+        # Each document has an identifiable heading from its identity fields
+        assert "### notes.txt" in prompt
+        assert "### 22222222-2222-2222-2222-222222222222" in prompt
+
+        # Internal metadata and bookkeeping keys are not exposed to the LLM
+        assert "source_type" not in prompt
+        assert "relevancy_score" not in prompt
+        assert "compression_applied" not in prompt
+        assert "{" not in prompt
+        assert "[" not in prompt
+
     @pytest.mark.asyncio
     async def test_orchestrator_handles_empty_context_payload(self) -> None:
         """Test handling of empty context payload."""

@@ -282,10 +282,14 @@ class OrchestratorAgent:
                 },
             )
 
+    # Payload keys that hold internal bookkeeping rather than content for the LLM
+    CONTEXT_INTERNAL_KEYS: ClassVar[set[str]] = {"compression_applied"}
+
     def _format_context_prompt(self, original_prompt: str, context_payload: dict[str, Any]) -> str:
         """Format context payload into enhanced prompt.
 
-        Based on PR 168 prompt enhancement format.
+        Document lists are rendered as readable multi-line sections with one
+        heading per document; other payload values render as titled sections.
 
         Args:
             original_prompt: User's original prompt
@@ -301,7 +305,17 @@ class OrchestratorAgent:
         # Format context sections
         context_sections = []
         for key, value in context_payload.items():
-            context_sections.append(f"## {key}\n{value}")
+            if key in self.CONTEXT_INTERNAL_KEYS:
+                continue
+            if key == "documents" and isinstance(value, list):
+                documents_section = self._format_documents(value)
+                if documents_section:
+                    context_sections.append(documents_section)
+            else:
+                context_sections.append(f"## {key}\n{value}")
+
+        if not context_sections:
+            return original_prompt
 
         formatted_context = "\n\n".join(context_sections)
 
@@ -311,6 +325,36 @@ class OrchestratorAgent:
 --- CONTEXT ---
 {formatted_context}
 --- END CONTEXT ---"""
+
+    def _format_documents(self, documents: list[Any]) -> str:
+        """Render a documents payload entry as readable prompt sections.
+
+        Each document contributes a heading built from its identity fields
+        (filename, falling back to file id) followed by its content with
+        newlines preserved. Internal metadata fields stay out of the prompt.
+
+        Args:
+            documents: Documents entry from the context payload
+
+        Returns:
+            Formatted section, or an empty string when nothing is renderable
+
+        """
+        document_sections = []
+        for index, document in enumerate(documents, start=1):
+            if not isinstance(document, dict):
+                document_sections.append(str(document))
+                continue
+            content = document.get("content")
+            if not content:
+                continue
+            heading = document.get("filename") or document.get("file_id") or f"Document {index}"
+            document_sections.append(f"### {heading}\n{content}")
+
+        if not document_sections:
+            return ""
+
+        return "\n\n".join(["## Documents", *document_sections])
 
     def _route_request(self, state: AgentState) -> AgentState:
         """Route request to appropriate specialist agent.

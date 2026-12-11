@@ -293,6 +293,29 @@ class TestDocumentContentOrganization:
         assert payload is not None
         assert isinstance(payload, dict)
 
+    def test_build_payload_includes_document_identity_fields(self, assembler_service) -> None:
+        """Test payload documents carry filename and file id for prompt headings."""
+        file_id = uuid4()
+        docs = [
+            RelevantDocument(
+                content="Document content 1",
+                relevancy_score=0.8,
+                file_metadata=FileMetadata(
+                    id=file_id,
+                    filename="test1.txt",
+                    size_bytes=100,
+                    mime_type="text/plain",
+                    file_path="/path/to/file1.txt",
+                ),
+                source_type="uploaded_file",
+            ),
+        ]
+
+        payload = assembler_service._build_payload(docs, compression_applied=False)
+
+        assert payload["documents"][0]["filename"] == "test1.txt"
+        assert payload["documents"][0]["file_id"] == str(file_id)
+
 
 # ==================== Phase 3.3: Unit Tests - Retry Loop ====================
 
