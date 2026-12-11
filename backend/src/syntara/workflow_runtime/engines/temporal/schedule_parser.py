@@ -7,6 +7,7 @@ objects used to create and manage Temporal Schedules.
 
 from datetime import datetime, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from temporalio.client import (
     ScheduleCalendarSpec,
@@ -87,7 +88,12 @@ def parse_iso8601_interval(interval: str, tz: str | None = None) -> ScheduleSpec
     parsed = parse_iso8601_repeating_interval(interval)
 
     if parsed.calendar_months is not None:
-        cal_spec = _interval_to_calendar_spec(parsed.start_at, parsed.calendar_months)
+        # Temporal evaluates calendar specs in the spec's timezone, so the
+        # wall-clock fields must come from the start instant converted into
+        # that timezone. Copying the UTC hour/day verbatim would shift the
+        # fire time by the zone's offset (10:00 UTC becomes 10:00 local).
+        local_start = parsed.start_at.astimezone(ZoneInfo(tz or "UTC"))
+        cal_spec = _interval_to_calendar_spec(local_start, parsed.calendar_months)
         return ScheduleSpec(
             calendars=[cal_spec],
             start_at=parsed.start_at,

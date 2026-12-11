@@ -415,3 +415,44 @@ class TestIntervalToCalendarSpec:
         assert spec.calendars[0].month == [ScheduleRange(1, 12)]
         assert len(spec.intervals) == 0
         assert len(spec.cron_expressions) == 0
+
+
+class TestCalendarSpecTimezone:
+    """Calendar specs must fire at the interval's absolute instant in the trigger timezone.
+
+    The calendar spec is evaluated by Temporal in the spec's timezone, so the
+    wall-clock fields must come from the start instant converted into that
+    timezone — otherwise 10:00 UTC with timezone America/New_York fires at
+    10:00 local time (15:00 UTC) instead of the stated instant.
+    """
+
+    @pytest.mark.parametrize(
+        ("tz", "expected_hour"),
+        [
+            (None, 10),  # UTC — unchanged
+            ("America/New_York", 5),  # EST is UTC-5 in January
+            ("Asia/Tokyo", 19),  # JST is UTC+9
+        ],
+    )
+    async def test_same_absolute_instant_across_timezones(self, tz: str | None, expected_hour: int) -> None:
+        """A monthly 10:00 UTC schedule must fire at the same instant in every timezone."""
+        spec = parse_iso8601_interval("R/2024-01-01T10:00:00Z/P1M", tz=tz)
+        assert spec.calendars[0].minute == [ScheduleRange(0)]
+        assert spec.calendars[0].hour == [ScheduleRange(expected_hour)]
+        assert spec.calendars[0].day_of_month == [ScheduleRange(1)]
+
+    async def test_wall_time_converted_with_dst_offset(self) -> None:
+        """July starts use the DST offset (EDT, UTC-4), not the standard-time offset."""
+        spec = parse_iso8601_interval("R/2024-07-01T10:00:00Z/P1M", tz="America/New_York")
+        assert spec.calendars[0].hour == [ScheduleRange(6)]
+
+    async def test_day_of_month_follows_localized_wall_time(self) -> None:
+        """A start that crosses midnight in the target zone shifts the calendar day."""
+        spec = parse_iso8601_interval("R/2024-03-01T20:00:00Z/P1M", tz="Asia/Tokyo")
+        assert spec.calendars[0].hour == [ScheduleRange(5)]
+        assert spec.calendars[0].day_of_month == [ScheduleRange(2)]
+
+    async def test_start_at_keeps_original_instant(self) -> None:
+        """The spec's start_at must stay the parsed instant, not the localized wall time."""
+        spec = parse_iso8601_interval("R/2024-01-01T10:00:00Z/P1M", tz="America/New_York")
+        assert spec.start_at == datetime(2024, 1, 1, 10, 0, tzinfo=UTC)
