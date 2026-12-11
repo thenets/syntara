@@ -12,6 +12,7 @@ from langchain_core.messages import HumanMessage
 from syntara.agent_orchestrator.agents.orchestrator_agent import OrchestratorAgent
 from syntara.agent_orchestrator.constants import AgentRoutes
 from syntara.agent_orchestrator.context_manager.models import ContextPackage
+from syntara.agent_orchestrator.exceptions import ContextIntegrationError
 from syntara.audit.emitter import AuditActorContext
 from tests.fixtures.settings import FakeSettingsCache
 
@@ -114,10 +115,14 @@ class TestOrchestratorAgentContextIntegration:
 
     @pytest.mark.asyncio
     async def test_orchestrator_handles_various_context_exceptions(self) -> None:
-        """Test handling of different context integration exception types."""
+        """Test handling of different context integration exception types.
+
+        Timeouts are absent from this list on purpose: a context assembly
+        timeout fails the invocation instead of falling back, per the
+        documented behavior of the request wall-clock limit.
+        """
         exceptions = [
             ConnectionError("Database connection failed"),
-            TimeoutError("Context retrieval timed out"),
             ValueError("Invalid query format"),
             RuntimeError("Context service internal error"),
             KeyError("Missing required field"),
@@ -442,3 +447,38 @@ class TestOrchestratorAgentLogging:
             routing_calls = [call for call in mock_logger.info.call_args_list if "Orchestrator routed" in str(call)]
             assert len(routing_calls) == 1
             assert str(invocation_id) in str(routing_calls[0])
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_context_timeout_surfaces_error() -> None:
+    """A context assembly timeout aborts the invocation instead of degrading it.
+
+    The request time limit is documented to abort context assembly with an
+    error, so the agent must fail the run rather than answer without any
+    gathered context.
+    """
+    mock_context_manager = MagicMock()
+    mock_context_manager.plan_request = AsyncMock(side_effect=TimeoutError("Context retrieval timed out"))
+
+    orchestrator = OrchestratorAgent(mock_context_manager)
+    invocation_id = uuid4()
+    original_prompt = "What deployment tools are available?"
+    state: AgentState = {
+        "prompt": original_prompt,
+        "original_prompt": original_prompt,
+        "session_id": "test-session",
+        "invocation_id": invocation_id,
+        "actor_context": AuditActorContext(),
+        "context_package": None,
+        "current_agent": "",
+        "messages": [HumanMessage("test")],
+        "result": None,
+        "metadata": None,
+        "llm_token_usage_log": [],
+    }
+
+    with pytest.raises(ContextIntegrationError) as exc_info:
+        await orchestrator.execute(state)
+
+    assert exc_info.value.invocation_id == str(invocation_id)
+    assert "Context integration failed" in str(exc_info.value)
