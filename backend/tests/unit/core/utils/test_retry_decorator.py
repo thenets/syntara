@@ -756,6 +756,91 @@ class TestRetryDecorator:
             assert call_count == 2  # Initial + 1 retry
 
     @pytest.mark.asyncio
+    async def test_policy_argument_disables_retry_for_uncertain_errors(
+        self,
+        override_settings: Callable[..., AbstractContextManager[object]],
+    ) -> None:
+        """A custom retryable-exception policy must be honored by the decorator.
+
+        Timeout and connection errors can leave the call's outcome unknown for
+        non-idempotent operations; a policy that rejects them must suppress the
+        default retry behavior.
+        """
+        call_count = 0
+
+        def reject_all(_error: Exception) -> bool:
+            return False
+
+        @retry_with_backoff(retryable_error=reject_all)
+        async def mock_tool_call(invocation_id: UUID, **kwargs: Any) -> str:
+            nonlocal call_count
+            call_count += 1
+            raise httpx.TimeoutException(message="Timed out")
+
+        with override_settings(
+            adapter_max_retries=3,
+            adapter_initial_backoff_seconds=0.1,
+        ):
+            with pytest.raises(httpx.TimeoutException):
+                await mock_tool_call(invocation_id=uuid4())
+
+        assert call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_policy_argument_can_retry_custom_errors(
+        self,
+        override_settings: Callable[..., AbstractContextManager[object]],
+    ) -> None:
+        """A custom policy returning True retries errors the default rejects."""
+        call_count = 0
+
+        def retry_all(_error: Exception) -> bool:
+            return True
+
+        @retry_with_backoff(retryable_error=retry_all)
+        async def mock_tool_call(invocation_id: UUID, **kwargs: Any) -> str:
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                msg = "Custom retryable failure"
+                raise ValueError(msg)
+            return "success"
+
+        with override_settings(
+            adapter_max_retries=3,
+            adapter_initial_backoff_seconds=0.1,
+        ):
+            result = await mock_tool_call(invocation_id=uuid4())
+
+        assert result == "success"
+        assert call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_default_policy_unchanged_without_argument(
+        self,
+        override_settings: Callable[..., AbstractContextManager[object]],
+    ) -> None:
+        """Bare decoration keeps classifying timeouts as retryable."""
+        call_count = 0
+
+        @retry_with_backoff
+        async def mock_llm_call(invocation_id: UUID, **kwargs: Any) -> str:
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                raise httpx.TimeoutException(message="Timed out")
+            return "success"
+
+        with override_settings(
+            adapter_max_retries=3,
+            adapter_initial_backoff_seconds=0.1,
+        ):
+            result = await mock_llm_call(invocation_id=uuid4())
+
+        assert result == "success"
+        assert call_count == 2
+
+    @pytest.mark.asyncio
     async def test_instance_method_logging_includes_invocation_id(
         self,
         override_settings: Callable[..., AbstractContextManager[object]],

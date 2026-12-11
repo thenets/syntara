@@ -1,10 +1,11 @@
 """Unit tests for tool execution failure handler."""
 
 import asyncio
-from typing import Any
+from typing import Any, ClassVar
 from unittest.mock import AsyncMock, Mock, patch
 from uuid import uuid4
 
+import httpx
 import pytest
 from langchain_core.messages import ToolCall, ToolMessage
 from langchain_core.tools import BaseTool
@@ -774,6 +775,106 @@ class TestMetricsEmissionAndDbPersistence:
         assert mock_run_coro.call_count == 2
         persist_call = mock_run_coro.call_args_list[-1]
         assert persist_call[0][2] == "tool execution DB persistence"
+
+
+class TestUncertainOutcomeNotRetried:
+    """A timed-out or dropped tool call must not be blindly re-issued.
+
+    A timeout or connection failure cannot tell whether the tool server
+    already ran the call, so re-issuing it may execute a non-idempotent
+    tool a second time. Such calls must execute at most once.
+    """
+
+    UNCERTAIN_ERRORS: ClassVar[list[Exception]] = [
+        httpx.TimeoutException(message="Request timed out"),
+        httpx.ConnectError(message="Connection dropped"),
+        TimeoutError("async timeout"),
+    ]
+
+    def _make_request(self) -> ToolCallRequest:
+        """Build a tool call request backed by a minimal mock tool."""
+        return ToolCallRequest(
+            tool_call=ToolCall(name="chatty_tool", args={}, id="call-uncertain"),
+            tool=MockTool(),
+            state={},
+            runtime=Mock(),
+        )
+
+    @pytest.mark.usefixtures("fast_retry_settings")
+    @pytest.mark.parametrize("exception", UNCERTAIN_ERRORS)
+    async def test_async_wrapper_executes_uncertain_tool_call_once(self, exception: Exception) -> None:
+        """Async wrapper must not retry a call whose outcome is unknown."""
+        calls = 0
+
+        async def mock_execute(_request: ToolCallRequest) -> ToolMessage:
+            nonlocal calls
+            calls += 1
+            raise exception
+
+        wrapper = create_tool_awrapper(session_id="session-abc", invocation_id=uuid4(), execution_id=uuid4())
+        result = await wrapper(self._make_request(), mock_execute)
+
+        assert calls == 1
+        assert isinstance(result, ToolMessage)
+        assert result.status == "error"
+
+    @pytest.mark.usefixtures("fast_retry_settings")
+    @pytest.mark.parametrize("exception", UNCERTAIN_ERRORS)
+    def test_sync_wrapper_executes_uncertain_tool_call_once(self, exception: Exception) -> None:
+        """Sync wrapper must not retry a call whose outcome is unknown."""
+        calls = 0
+
+        def mock_execute(_request: ToolCallRequest) -> ToolMessage:
+            nonlocal calls
+            calls += 1
+            raise exception
+
+        wrapper = create_tool_wrapper(session_id="session-abc", invocation_id=uuid4(), execution_id=uuid4())
+        result = wrapper(self._make_request(), mock_execute)
+
+        assert calls == 1
+        assert isinstance(result, ToolMessage)
+        assert result.status == "error"
+
+    @pytest.mark.usefixtures("fast_retry_settings")
+    async def test_async_wrapper_still_retries_definite_server_error(self) -> None:
+        """A 503 response means the tool did not run; retrying stays allowed."""
+        calls = 0
+
+        async def mock_execute(_request: ToolCallRequest) -> ToolMessage:
+            nonlocal calls
+            calls += 1
+            request = httpx.Request("POST", "http://tool-server.test/call")
+            response = httpx.Response(503, request=request)
+            msg = "Service unavailable"
+            raise httpx.HTTPStatusError(msg, request=request, response=response)
+
+        wrapper = create_tool_awrapper(session_id="session-abc", invocation_id=uuid4(), execution_id=uuid4())
+        result = await wrapper(self._make_request(), mock_execute)
+
+        assert calls == 4  # Initial + 3 retries
+        assert isinstance(result, ToolMessage)
+        assert result.status == "error"
+
+    @pytest.mark.usefixtures("fast_retry_settings")
+    def test_sync_wrapper_still_retries_definite_server_error(self) -> None:
+        """A 503 response means the tool did not run; retrying stays allowed."""
+        calls = 0
+
+        def mock_execute(_request: ToolCallRequest) -> ToolMessage:
+            nonlocal calls
+            calls += 1
+            request = httpx.Request("POST", "http://tool-server.test/call")
+            response = httpx.Response(503, request=request)
+            msg = "Service unavailable"
+            raise httpx.HTTPStatusError(msg, request=request, response=response)
+
+        wrapper = create_tool_wrapper(session_id="session-abc", invocation_id=uuid4(), execution_id=uuid4())
+        result = wrapper(self._make_request(), mock_execute)
+
+        assert calls == 4  # Initial + 3 retries
+        assert isinstance(result, ToolMessage)
+        assert result.status == "error"
 
 
 class TestReportToolFailure:

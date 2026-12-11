@@ -10,7 +10,7 @@ import functools
 import random
 import time
 from collections.abc import Callable, Mapping
-from typing import Any, TypeVar
+from typing import Any, TypeVar, overload
 
 import httpx
 import openai
@@ -160,7 +160,19 @@ def _extract_invocation_context(args: tuple[Any, ...], kwargs: dict[str, Any]) -
     return invocation_id, turn_id
 
 
-def retry_with_backoff(func: T) -> T:  # noqa: C901, UP047
+@overload
+def retry_with_backoff(func: T) -> T: ...  # noqa: UP047
+
+
+@overload
+def retry_with_backoff(*, retryable_error: Callable[[Exception], bool]) -> Callable[[T], T]: ...
+
+
+def retry_with_backoff(  # noqa: C901, UP047
+    func: T | None = None,
+    *,
+    retryable_error: Callable[[Exception], bool] | None = None,
+) -> T | Callable[[T], T]:
     """Add retry logic with exponential backoff to async functions.
 
     This decorator wraps async functions to automatically retry on transient
@@ -171,110 +183,126 @@ def retry_with_backoff(func: T) -> T:  # noqa: C901, UP047
     - Comprehensive logging with invocation_id and turn_id
     - Interruption handling during backoff
 
+    It can be used as a bare decorator (``@retry_with_backoff``), which
+    classifies errors with :func:`is_retryable_error`, or parameterized
+    (``@retry_with_backoff(retryable_error=policy)``) to override which
+    exceptions are retried. Callers wrapping non-idempotent operations pass
+    a policy that never retries errors with an uncertain request outcome.
+
     Note: C901 (complexity) is ignored because this implements a retry state
     machine with multiple error paths and logging requirements. The complexity
     is justified and extracting functions would reduce readability.
 
     Args:
-        func: Async function to wrap with retry logic
+        func: Async function to wrap with retry logic (bare-decorator usage)
+        retryable_error: Policy classifying an exception as retryable.
+            Defaults to :func:`is_retryable_error` when omitted.
 
     Returns:
-        Wrapped function with retry behavior
+        Wrapped function with retry behavior, or a decorator when called
+        with keyword arguments only.
 
     """
+    classify = retryable_error if retryable_error is not None else is_retryable_error
 
-    @functools.wraps(func)
-    async def wrapper(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
-        """Implement retry logic."""
-        settings = get_settings()
-        max_retries = settings.adapter_max_retries
-        timeout = settings.adapter_request_timeout_seconds
+    def decorator(wrapped_func: T) -> T:  # noqa: C901
+        @functools.wraps(wrapped_func)
+        async def wrapper(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+            """Implement retry logic."""
+            settings = get_settings()
+            max_retries = settings.adapter_max_retries
+            timeout = settings.adapter_request_timeout_seconds
 
-        # Extract invocation_id and turn_id from arguments
-        invocation_id, turn_id = _extract_invocation_context(args, kwargs)
+            # Extract invocation_id and turn_id from arguments
+            invocation_id, turn_id = _extract_invocation_context(args, kwargs)
 
-        # Build log context string
-        log_context = f"invocation_id={invocation_id}"
-        if turn_id is not None:
-            log_context += f" turn_id={turn_id}"
+            # Build log context string
+            log_context = f"invocation_id={invocation_id}"
+            if turn_id is not None:
+                log_context += f" turn_id={turn_id}"
 
-        attempt = 0
-        start_time = time.time()
-        last_error: Exception | None = None
+            attempt = 0
+            start_time = time.time()
+            last_error: Exception | None = None
 
-        while attempt <= max_retries:
-            try:
-                # Execute with timeout
-                result = await asyncio.wait_for(func(*args, **kwargs), timeout=timeout)
+            while attempt <= max_retries:
+                try:
+                    # Execute with timeout
+                    result = await asyncio.wait_for(wrapped_func(*args, **kwargs), timeout=timeout)
 
-                # Log success if we had previous failures
-                if attempt > 0:
-                    total_time = time.time() - start_time
-                    logger.info(
-                        "Retry succeeded on attempt",
-                        attempt=attempt,
+                    # Log success if we had previous failures
+                    if attempt > 0:
+                        total_time = time.time() - start_time
+                        logger.info(
+                            "Retry succeeded on attempt",
+                            attempt=attempt,
+                            max_retries=max_retries,
+                            context=log_context,
+                            total_time=total_time,
+                        )
+
+                    return result
+
+                except asyncio.CancelledError:
+                    # Handle interruption during execution or backoff
+                    logger.warning("Operation cancelled", context=log_context)
+                    raise
+
+                except Exception as error:
+                    last_error = error
+
+                    # Classify error
+                    if not classify(error):
+                        # Non-retryable error - fail immediately
+                        logger.warning(
+                            "Non-retryable error",
+                            context=log_context,
+                            error_type=type(error).__name__,
+                        )
+                        raise
+
+                    # Check if we can retry
+                    if attempt >= max_retries:
+                        # Exhausted retries
+                        total_time = time.time() - start_time
+                        logger.warning(
+                            "All retries exhausted",
+                            context=log_context,
+                            attempts=attempt + 1,
+                            total_time=total_time,
+                            final_error=type(error).__name__,
+                        )
+                        raise
+
+                    # Calculate backoff and sleep
+                    delay = calculate_backoff(attempt, settings)
+                    logger.debug(
+                        "Retry attempt after error",
+                        attempt=attempt + 1,
                         max_retries=max_retries,
                         context=log_context,
-                        total_time=total_time,
-                    )
-
-                return result
-
-            except asyncio.CancelledError:
-                # Handle interruption during execution or backoff
-                logger.warning("Operation cancelled", context=log_context)
-                raise
-
-            except Exception as error:
-                last_error = error
-
-                # Classify error
-                if not is_retryable_error(error):
-                    # Non-retryable error - fail immediately
-                    logger.warning(
-                        "Non-retryable error",
-                        context=log_context,
                         error_type=type(error).__name__,
+                        delay=delay,
                     )
-                    raise
 
-                # Check if we can retry
-                if attempt >= max_retries:
-                    # Exhausted retries
-                    total_time = time.time() - start_time
-                    logger.warning(
-                        "All retries exhausted",
-                        context=log_context,
-                        attempts=attempt + 1,
-                        total_time=total_time,
-                        final_error=type(error).__name__,
-                    )
-                    raise
+                    try:
+                        await asyncio.sleep(delay)
+                    except asyncio.CancelledError:
+                        # Handle interruption during backoff sleep
+                        logger.warning("Backoff interrupted", context=log_context)
+                        raise
 
-                # Calculate backoff and sleep
-                delay = calculate_backoff(attempt, settings)
-                logger.debug(
-                    "Retry attempt after error",
-                    attempt=attempt + 1,
-                    max_retries=max_retries,
-                    context=log_context,
-                    error_type=type(error).__name__,
-                    delay=delay,
-                )
+                    attempt += 1
 
-                try:
-                    await asyncio.sleep(delay)
-                except asyncio.CancelledError:
-                    # Handle interruption during backoff sleep
-                    logger.warning("Backoff interrupted", context=log_context)
-                    raise
+            # This should never be reached, but handle it defensively
+            if last_error:
+                raise last_error
+            msg = "Retry logic error: no result and no error"
+            raise RuntimeError(msg)
 
-                attempt += 1
+        return wrapper  # type: ignore[return-value]
 
-        # This should never be reached, but handle it defensively
-        if last_error:
-            raise last_error
-        msg = "Retry logic error: no result and no error"
-        raise RuntimeError(msg)
-
-    return wrapper  # type: ignore[return-value]
+    if func is not None:
+        # Bare-decorator usage: @retry_with_backoff
+        return decorator(func)
+    return decorator
