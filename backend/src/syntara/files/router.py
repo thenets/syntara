@@ -188,10 +188,22 @@ async def upload_files(
     # Validate and save files (returns in-memory FileMetadata objects)
     file_metadata_list = await file_manager.validate_and_save_files(body.files, body.project_id)
 
-    for metadata in file_metadata_list:
-        db.add(metadata)
+    try:
+        for metadata in file_metadata_list:
+            db.add(metadata)
 
-    await db.commit()
+        await db.commit()
+    except Exception:
+        # The storage objects were already written; without metadata rows
+        # pointing at them they are unreachable, so remove them before the
+        # error propagates.
+        logger.exception(
+            "Failed to persist uploaded files, removing stored objects",
+            project_id=str(body.project_id),
+            file_count=len(file_metadata_list),
+        )
+        await file_manager.cleanup_saved_files(file_metadata_list)
+        raise
 
     # Refresh to get database-assigned values
     for metadata in file_metadata_list:
