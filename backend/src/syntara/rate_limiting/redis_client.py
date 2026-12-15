@@ -21,15 +21,22 @@ local max_tokens = tonumber(ARGV[1])
 local window     = tonumber(ARGV[2])
 local now        = tonumber(ARGV[3])
 
-local data    = redis.call('HMGET', key, 'tokens', 'last_ts')
-local tokens  = tonumber(data[1])
-local last_ts = tonumber(data[2])
+local data       = redis.call('HMGET', key, 'tokens', 'last_ts', 'max_tokens', 'window')
+local tokens     = tonumber(data[1])
+local last_ts    = tonumber(data[2])
+local stored_max = tonumber(data[3])
+local stored_win = tonumber(data[4])
 
-if tokens == nil then
-    -- First request: initialise bucket at full capacity minus one
+if tokens == nil
+    or stored_max == nil or stored_win == nil
+    or stored_max ~= max_tokens or stored_win ~= window then
+    -- Missing bucket, or one filled under different rate limit settings:
+    -- start from a clean bucket rather than repricing state that accrued
+    -- under the old limit/window at the new rate
     tokens  = max_tokens - 1
     last_ts = now
-    redis.call('HMSET', key, 'tokens', tokens, 'last_ts', last_ts)
+    redis.call('HMSET', key, 'tokens', tokens, 'last_ts', last_ts,
+               'max_tokens', max_tokens, 'window', window)
     redis.call('EXPIRE', key, window + 1)
     return {1, math.floor(tokens), tostring(now + window)}
 end
