@@ -292,6 +292,84 @@ async def test_the_lookup_filters_by_temporal_id_in_the_query() -> None:
 
 
 @pytest.mark.asyncio
+async def test_first_iteration_restore_matches_the_pre_upgrade_bare_canvas_row() -> None:
+    """A run from before per-iteration IDs kept a loop's first body iteration on the bare canvas record.
+
+    Restoring that iteration has to query the bare row too; without it the retry
+    finds no source record, treats the failed occurrence as work that never
+    finished, and re-executes the iteration it was meant to replay.
+    """
+    captured: list[Any] = []
+    session = _mock_session([])
+
+    def capture(stmt: Any) -> MagicMock:  # noqa: ANN401 — the statement type is SQLAlchemy-internal
+        captured.append(stmt)
+        result = MagicMock()
+        result.first.return_value = None
+        return result
+
+    session.exec.side_effect = capture
+
+    async def mock_get_db():  # noqa: ANN202
+        yield session
+
+    with patch(
+        "syntara.workflow_runtime.engines.temporal.activities.retry_node_replay_activity.get_db",
+        mock_get_db,
+    ):
+        assert await replay_retry_node_activity("src-1", "body_a", "body_a_iter_0") is None
+
+    assert len(captured) == 1
+    sql = str(
+        captured[0].compile(
+            dialect=postgresql.dialect(),  # type: ignore[no-untyped-call]
+            compile_kwargs={"literal_binds": True},
+        )
+    )
+    assert "'body_a'" in sql
+
+
+@pytest.mark.asyncio
+async def test_a_failed_first_iteration_restores_from_the_pre_upgrade_bare_canvas_row() -> None:
+    """A first-iteration failure recorded under the bare canvas ID is restorable.
+
+    The row is the occurrence the retry targets: without the bare-ID match the
+    restore finds nothing, the caller treats the node as work that never
+    finished, and the failed iteration re-runs instead of being replayed. The
+    session applies the query's own ID predicate to the stored row, so what
+    decides is the ID set the code queries, not one the test reconstructs.
+    """
+    row = _Row("body_a", ActivityStatus.FAILED, {"partial": True}, error_details="exit code 1")
+    session = AsyncMock()
+
+    async def exec_with_query_predicate(stmt: Any) -> MagicMock:  # noqa: ANN401 — SQLAlchemy-internal type
+        sql = str(
+            stmt.compile(
+                dialect=postgresql.dialect(),  # type: ignore[no-untyped-call]
+                compile_kwargs={"literal_binds": True},
+            )
+        )
+        result = MagicMock()
+        result.first.return_value = row if f"'{row.temporal_activity_id}'" in sql else None
+        return result
+
+    session.exec.side_effect = exec_with_query_predicate
+
+    async def mock_get_db():  # noqa: ANN202
+        yield session
+
+    with patch(
+        "syntara.workflow_runtime.engines.temporal.activities.retry_node_replay_activity.get_db",
+        mock_get_db,
+    ):
+        restored = await replay_retry_node_activity("src-1", "body_a", "body_a_iter_0")
+
+    assert restored is not None
+    assert restored["status"] == "failed"
+    assert restored["error_details"] == "exit code 1"
+
+
+@pytest.mark.asyncio
 async def test_empty_request_short_circuits() -> None:
     """Nothing requested means no query and no result."""
     assert await _run([], None) is None

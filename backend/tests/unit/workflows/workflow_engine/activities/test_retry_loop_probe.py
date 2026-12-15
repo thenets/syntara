@@ -128,3 +128,45 @@ async def test_missing_evidence_for_any_iterate_entry_means_iteration_was_not_re
     sql = _render(queries[0])
     assert "entry_a_iter_1_iter_0" in sql
     assert "entry_b_iter_1_iter_0" in sql
+
+
+@pytest.mark.asyncio
+async def test_first_iteration_probe_matches_a_pre_upgrade_bare_canvas_row() -> None:
+    """A run from before per-iteration IDs stored iteration zero on the bare canvas record.
+
+    The original per-node record kept the canvas ID it was created with, and only
+    later iterations received ``#iter-N`` composite keys. Without querying the
+    bare row, a retry of such a run sees no evidence for the first iteration and
+    replays the loop as if the source never entered it.
+    """
+    answer, queries = await _run(["body_a"], [0], found=[True])
+
+    assert answer is True
+    sql = _render(queries[0])
+    assert "'body_a'" in sql
+    # The bare row only counts when the source run started it: every node has a
+    # pristine record under its bare ID, and one the run never scheduled must
+    # not pass as iteration evidence.
+    assert "started_at IS NOT NULL" in sql
+
+
+@pytest.mark.asyncio
+async def test_first_iteration_probe_matches_a_pre_upgrade_bare_loop_control_row() -> None:
+    """A nested loop's single logical row lived under the bare loop ID before per-iteration IDs."""
+    answer, queries = await _run([], [0], child_loop_entry_ids=["inner"], found=[True])
+
+    assert answer is True
+    sql = _render(queries[0])
+    assert "'inner'" in sql
+    assert "started_at IS NOT NULL" in sql
+
+
+@pytest.mark.asyncio
+async def test_nested_first_iteration_probe_matches_a_pre_upgrade_bare_canvas_row() -> None:
+    """A node's first occurrence in nested loops is the all-zero path, stored under its bare ID."""
+    answer, queries = await _run(["body_a"], [0, 0], found=[True])
+
+    assert answer is True
+    sql = _render(queries[0])
+    assert "'body_a'" in sql
+    assert "started_at IS NOT NULL" in sql
