@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Syntara API",
-    "version": "1.7.0",
+    "version": "1.6.0",
     "description": "A distributed multi-agent workflow orchestration system"
   },
   "servers": [
@@ -55276,15 +55276,9 @@
             "description": "List of Ansible Automation Platform credential names to use (requires organization_name, resolved at launch time)"
           },
           "verbosity": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/AAPVerbosity"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Job verbosity level (0-5)"
+            "$ref": "#/components/schemas/AAPVerbosity",
+            "description": "Job verbosity level (0-5)",
+            "default": 0
           },
           "job_type": {
             "anyOf": [

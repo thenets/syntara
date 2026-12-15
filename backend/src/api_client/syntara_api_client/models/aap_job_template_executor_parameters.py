@@ -52,7 +52,7 @@ class AAPJobTemplateExecutorParameters:
                 precedence over credential_names)
             credential_names (list[str] | None | Unset): List of Ansible Automation Platform credential names to use
                 (requires organization_name, resolved at launch time)
-            verbosity (AAPVerbosity | None | Unset): Ansible Automation Platform job verbosity levels (0-5).
+            verbosity (AAPVerbosity | Unset): Ansible Automation Platform job verbosity levels (0-5).
             job_type (AAPJobType | None | Unset): Job type override: 'run' or 'check' (dry run)
             forks (int | None | Unset): Number of parallel forks for job execution
             job_slicing (int | None | Unset): Number of job slices
@@ -80,7 +80,7 @@ class AAPJobTemplateExecutorParameters:
     job_template_name: None | str | Unset = UNSET
     job_credentials: list[int] | None | Unset = UNSET
     credential_names: list[str] | None | Unset = UNSET
-    verbosity: AAPVerbosity | None | Unset = UNSET
+    verbosity: AAPVerbosity | Unset = UNSET
     job_type: AAPJobType | None | Unset = UNSET
     forks: int | None | Unset = UNSET
     job_slicing: int | None | Unset = UNSET
@@ -195,13 +195,9 @@ class AAPJobTemplateExecutorParameters:
         else:
             credential_names = self.credential_names
 
-        verbosity: int | None | Unset
-        if isinstance(self.verbosity, Unset):
-            verbosity = UNSET
-        elif isinstance(self.verbosity, AAPVerbosity):
+        verbosity: int | Unset = UNSET
+        if not isinstance(self.verbosity, Unset):
             verbosity = self.verbosity.value
-        else:
-            verbosity = self.verbosity
 
         job_type: None | str | Unset
         if isinstance(self.job_type, Unset):
@@ -474,22 +470,12 @@ class AAPJobTemplateExecutorParameters:
 
         credential_names = _parse_credential_names(d.pop("credentialNames", UNSET))
 
-        def _parse_verbosity(data: object) -> AAPVerbosity | None | Unset:
-            if data is None:
-                return data
-            if isinstance(data, Unset):
-                return data
-            try:
-                if not isinstance(data, int):
-                    raise TypeError()
-                verbosity_type_0 = AAPVerbosity(data)
-
-                return verbosity_type_0
-            except (TypeError, ValueError, AttributeError, KeyError):
-                pass
-            return cast(AAPVerbosity | None | Unset, data)
-
-        verbosity = _parse_verbosity(d.pop("verbosity", UNSET))
+        _verbosity = d.pop("verbosity", UNSET)
+        verbosity: AAPVerbosity | Unset
+        if isinstance(_verbosity, Unset):
+            verbosity = UNSET
+        else:
+            verbosity = AAPVerbosity(_verbosity)
 
         def _parse_job_type(data: object) -> AAPJobType | None | Unset:
             if data is None:
