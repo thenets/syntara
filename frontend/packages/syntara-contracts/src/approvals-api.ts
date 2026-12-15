@@ -459,6 +459,11 @@ export interface components {
        * @description Error message if the decision failed
        */
       error?: string | null
+      /**
+       * Signal Delivery Error
+       * @description Error if the workflow signal failed after the decision was recorded
+       */
+      signal_delivery_error?: string | null
     }
     /**
      * BatchApprovalResponse

@@ -26,6 +26,10 @@ class BatchApprovalResult(UserReferenceFieldsMixin, SQLModel):
         default=None, description="Notes provided with the decision (echoed back from request)"
     )
     error: str | None = Field(default=None, description="Error message if the decision failed")
+    signal_delivery_error: str | None = Field(
+        default=None,
+        description="Error if the workflow signal failed after the decision was recorded",
+    )
 
 
 class BatchApprovalResponse(SQLModel):

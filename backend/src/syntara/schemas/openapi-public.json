@@ -41631,6 +41631,18 @@
             ],
             "title": "Error",
             "description": "Error message if the decision failed"
+          },
+          "signal_delivery_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Signal Delivery Error",
+            "description": "Error if the workflow signal failed after the decision was recorded"
           }
         }
       },
