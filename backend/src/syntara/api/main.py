@@ -20,7 +20,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.docs import get_redoc_html, get_swagger_ui_html
 from fastapi.responses import HTMLResponse, RedirectResponse
 from pydantic import ValidationError as PydanticValidationError
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlmodel import text
 from temporalio.service import RPCError
 
@@ -54,6 +54,7 @@ from syntara.authz.exceptions import (  # noqa: F401
 from syntara.core.config.base import get_settings, validate_encryption_key_at_startup, validate_execution_plane_settings
 from syntara.core.database.session import AsyncSessionLocal, engine
 from syntara.core.error_handlers import (
+    database_unavailable_handler,
     generic_exception_handler,
     integrity_error_handler,
     problem_details_response_map,
@@ -517,6 +518,10 @@ app.add_exception_handler(RPCError, temporal_rpc_error_handler)  # type: ignore[
 app.add_exception_handler(PydanticValidationError, validation_error_handler)  # type: ignore[arg-type]
 app.add_exception_handler(RequestValidationError, validation_error_handler)  # type: ignore[arg-type]
 app.add_exception_handler(IntegrityError, integrity_error_handler)  # type: ignore[arg-type]
+# Database unavailability is transient infrastructure trouble, not a server
+# bug: answer 503 with a Retry-After hint instead of the generic 500.
+app.add_exception_handler(OperationalError, database_unavailable_handler)
+app.add_exception_handler(ConnectionRefusedError, database_unavailable_handler)
 app.add_exception_handler(ValueError, value_error_handler)  # type: ignore[arg-type]
 app.add_exception_handler(HTTPException, core_http_exception_handler)  # type: ignore[arg-type]
 app.add_exception_handler(BodyTooLargeError, body_too_large_exception_handler)  # type: ignore[arg-type]
