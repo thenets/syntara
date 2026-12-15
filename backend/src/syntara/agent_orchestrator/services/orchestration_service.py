@@ -1195,10 +1195,15 @@ class OrchestrationService:
             return
 
         # Attach tool-usage summary for execution results.
+        # Counts come from the executed tool_call steps in the agent trace (the same
+        # source as tools_used), not from LLM-emitted tool_calls in the message
+        # history, so invalid, not-selected and dropped calls are excluded.
         # Shallow-copy so we do not mutate the shared final_state["result"] reference.
         payload = result
         if isinstance(result, dict):
-            used_tools = aggregate_used_tools(final_state.get("messages"))
+            agent_trace = result.get("agent_trace")
+            steps = agent_trace.get("steps") if isinstance(agent_trace, dict) else None
+            used_tools = aggregate_used_tools(steps)
             if used_tools:
                 payload = {**result, "used_tools": used_tools}
 

@@ -6,6 +6,7 @@ Also verifies that sensitive URL components (query params, fragments)
 are redacted from log output while the full URL is sent to the signal.
 """
 
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
@@ -185,6 +186,75 @@ class TestSendCompletionCallback:
         )
         assert "used_tools" not in shared_result
         assert final_state["result"] is shared_result
+
+    @pytest.mark.asyncio
+    async def test_used_tools_count_executions_not_llm_requests(
+        self, orchestration_service: OrchestrationService
+    ) -> None:
+        """used_tools counts executed tool steps, ignoring requested-but-never-run calls."""
+        callback_url = "http://localhost/signal/activity/exec"
+        invocation_id = uuid4()
+        final_state = _make_final_state(
+            metadata={"callback_url": callback_url},
+            result={
+                "content": "done",
+                "agent_trace": {
+                    "steps": [
+                        {"type": "tool_call", "tool_name": "search"},
+                        {"type": "tool_result", "tool_name": "search", "status": "success"},
+                        {"type": "tool_call", "tool_name": "search"},
+                    ]
+                },
+            },
+        )
+        # LLM requested a nonexistent tool twice on top of the real executions.
+        final_state["messages"] = [
+            SimpleNamespace(tool_calls=[{"name": "search"}, {"name": "nonexistent_tool"}]),
+            SimpleNamespace(tool_calls=[{"name": "nonexistent_tool"}]),
+        ]
+
+        with patch(
+            "syntara.agent_orchestrator.services.orchestration_service.WorkflowSignalClient.send_success_signal",
+            new_callable=AsyncMock,
+        ) as mock_signal:
+            await orchestration_service._send_completion_callback(final_state, invocation_id)
+
+        mock_signal.assert_awaited_once_with(
+            callback_url,
+            invocation_id,
+            {
+                "content": "done",
+                "agent_trace": {
+                    "steps": [
+                        {"type": "tool_call", "tool_name": "search"},
+                        {"type": "tool_result", "tool_name": "search", "status": "success"},
+                        {"type": "tool_call", "tool_name": "search"},
+                    ]
+                },
+                "used_tools": [{"name": "search", "count": 2}],
+            },
+        )
+
+    @pytest.mark.asyncio
+    async def test_used_tools_omitted_when_result_has_no_agent_trace(
+        self, orchestration_service: OrchestrationService
+    ) -> None:
+        """Without executed-tool trace data in the result, no used_tools is attached."""
+        callback_url = "http://localhost/signal/activity/no-trace"
+        invocation_id = uuid4()
+        final_state = _make_final_state(
+            metadata={"callback_url": callback_url},
+            result={"content": "done"},
+        )
+        final_state["messages"] = [SimpleNamespace(tool_calls=[{"name": "search"}])]
+
+        with patch(
+            "syntara.agent_orchestrator.services.orchestration_service.WorkflowSignalClient.send_success_signal",
+            new_callable=AsyncMock,
+        ) as mock_signal:
+            await orchestration_service._send_completion_callback(final_state, invocation_id)
+
+        mock_signal.assert_awaited_once_with(callback_url, invocation_id, {"content": "done"})
 
 
 class TestCallbackUrlRedaction:
