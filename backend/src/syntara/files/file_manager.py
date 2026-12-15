@@ -369,6 +369,36 @@ class FileManager:
 
         return file_metadata_list
 
+    async def cleanup_saved_files(self, file_metadata_list: list[FileMetadata]) -> None:
+        """Best-effort delete stored objects for uploads that were never persisted.
+
+        Called when database persistence of already-stored files fails (for
+        example the commit violates a foreign key because the owning project
+        row disappeared mid-request): with no metadata rows pointing at them,
+        the stored objects are unreachable. Failures are logged, never raised.
+
+        Args:
+            file_metadata_list: FileMetadata objects whose file_path was saved
+
+        """
+        if not file_metadata_list:
+            return
+
+        try:
+            retriever = self.get_retriever()
+        except FileStorageUnavailableError:
+            logger.warning(
+                "File storage unavailable while cleaning up stored files after failed persistence",
+                file_count=len(file_metadata_list),
+                exc_info=True,
+            )
+            return
+
+        await self._cleanup_saved_files(
+            retriever,
+            [fm.file_path for fm in file_metadata_list],
+        )
+
     async def get_file_metadata(
         self,
         file_id: UUID,
