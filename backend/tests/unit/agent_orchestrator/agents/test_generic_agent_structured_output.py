@@ -285,6 +285,51 @@ class TestGenericAgentStructuredOutputNoTools:
         assert service._should_call_tools(result_state) == END
 
     @pytest.mark.asyncio
+    async def test_execute_structured_strips_unparsable_tool_calls_before_routing(
+        self, mock_llm: MagicMock, sample_state: AgentState, server_info_schema: dict[str, Any]
+    ) -> None:
+        """A parsed structured result survives even when the gateway adds a malformed call.
+
+        The gateway may force the structured result into a tool call whose
+        arguments fail to parse (landing in ``invalid_tool_calls``) while the
+        message text still parses against the schema. The stored message must
+        keep routing to END so the valid structured result is not discarded.
+        """
+        sample_state["response_schema"] = server_info_schema
+
+        parsed_output = {"hostname": "server-01", "ip": "192.168.1.10", "status": "active"}
+        raw_message = AIMessage(
+            content=json.dumps(parsed_output),
+            invalid_tool_calls=[
+                {
+                    "name": "json_schema",
+                    "args": '{"hostname": ',
+                    "id": "structured-output",
+                    "error": "Expecting value: line 1 column 14 (char 13)",
+                }
+            ],
+            usage_metadata={"input_tokens": 80, "output_tokens": 20, "total_tokens": 100},
+        )
+        mock_structured_llm = MagicMock()
+        mock_structured_llm.ainvoke = AsyncMock(
+            return_value={"raw": raw_message, "parsed": parsed_output, "parsing_error": None}
+        )
+        mock_llm.with_structured_output.return_value = mock_structured_llm
+
+        agent = GenericAgent(llm=mock_llm, available_tools=[])
+        with patch("syntara.agent_orchestrator.agents.generic_agent.record_llm_call") as mock_record:
+            mock_record.side_effect = _make_record_side_effect()
+            result_state = await agent.execute_as_node(sample_state)
+
+        assert result_state["result"] is not None
+        assert result_state["result"]["content"] == parsed_output
+        final_message = result_state["messages"][-1]
+        assert isinstance(final_message, AIMessage)
+        assert not final_message.invalid_tool_calls
+        service = OrchestrationService(llm=MagicMock(spec=ChatOpenAI), context_manager_planner=MagicMock())
+        assert service._should_call_tools(result_state) == END
+
+    @pytest.mark.asyncio
     @pytest.mark.usefixtures("fast_retry_settings")
     async def test_execute_structured_rejects_invalid_tool_call_arguments(
         self, mock_llm: MagicMock, sample_state: AgentState, server_info_schema: dict[str, Any]

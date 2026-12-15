@@ -89,6 +89,21 @@ class EmptyLLMResponseError(AgentOrchestratorError, RetryableError):
         super().__init__("LLM returned empty response with no tool calls", invocation_id)
 
 
+class InvalidToolCallError(AgentOrchestratorError, RetryableError):
+    """Raised when the LLM emits a tool call whose arguments cannot be parsed.
+
+    LangChain parks such calls in ``invalid_tool_calls`` instead of
+    ``tool_calls``. Without a well-formed call to execute, the agent loop
+    must not complete with the response's preamble text as the answer.
+    Retryable because a fresh attempt usually produces parseable arguments.
+    MRO: InvalidToolCallError → AgentOrchestratorError → RetryableError → SyntaraError.
+    """
+
+    def __init__(self, invocation_id: str | None = None) -> None:
+        """Initialize with optional invocation ID for context."""
+        super().__init__("LLM produced a tool call with malformed arguments", invocation_id)
+
+
 class StructuredOutputValidationError(AgentOrchestratorError, RetryableError):
     """Raised when structured output does not satisfy the response schema.
 

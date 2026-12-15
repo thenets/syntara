@@ -556,6 +556,57 @@ class TestGenericAgentPromptEngineering:
                 await agent.execute_as_node(state)
 
     @pytest.mark.asyncio
+    async def test_generic_agent_rejects_preamble_with_malformed_tool_call(self) -> None:
+        """Test a preamble + unparseable tool call does not complete as the answer.
+
+        The model emitted a tool call whose arguments failed JSON parsing, so
+        LangChain parked it in ``invalid_tool_calls``. The preamble text must
+        not be accepted as a valid final answer: the step fails (retryably)
+        instead of completing the invocation successfully.
+        """
+        mock_llm = Mock()
+        mock_llm_with_tools = AsyncMock()
+        mock_llm_with_tools.ainvoke.return_value = AIMessage(
+            content="Let me look that up for you.",
+            response_metadata={},
+            invalid_tool_calls=[
+                {
+                    "name": "search_docs",
+                    "args": '{"query": ',
+                    "id": "call_1",
+                    "error": "Expecting value: line 1 column 10 (char 9)",
+                }
+            ],
+        )
+        mock_llm.bind_tools.return_value = mock_llm_with_tools
+        mock_llm.model_name = "anthropic/claude-3.5-sonnet"
+
+        agent = GenericAgent(llm=mock_llm, available_tools=[])
+        invocation_id = uuid4()
+        state: AgentState = {
+            "prompt": "test query",
+            "original_prompt": "test query",
+            "session_id": "test-session",
+            "invocation_id": invocation_id,
+            "actor_context": AuditActorContext(),
+            "context_package": None,
+            "current_agent": "generic_agent",
+            "messages": [HumanMessage("test")],
+            "result": None,
+            "metadata": None,
+            "llm_token_usage_log": [],
+        }
+
+        with patch("syntara.core.utils.retry.get_settings") as mock_settings:
+            mock_settings.return_value.adapter_max_retries = 0
+            mock_settings.return_value.adapter_request_timeout_seconds = 30
+            with pytest.raises(AgentOrchestratorError) as exc_info:
+                await agent.execute_as_node(state)
+
+        assert exc_info.value.invocation_id == str(invocation_id)
+        assert "malformed arguments" in str(exc_info.value)
+
+    @pytest.mark.asyncio
     async def test_generic_agent_allows_tool_calls_with_empty_text(self) -> None:
         """Test GenericAgent does not raise when LLM returns tool_calls with empty text."""
         mock_llm = Mock()

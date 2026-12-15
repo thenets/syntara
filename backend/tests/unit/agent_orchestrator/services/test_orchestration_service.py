@@ -8,11 +8,15 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import pytest
+from langchain_core.messages import AIMessage
 from langchain_core.tools import BaseTool
+from langgraph.graph import END
 
+from syntara.agent_orchestrator.constants import AgentRoutes
 from syntara.agent_orchestrator.context_manager.models import ContextPackage
-from syntara.agent_orchestrator.exceptions import InvocationCancelledError
+from syntara.agent_orchestrator.exceptions import AgentOrchestratorError, InvocationCancelledError
 from syntara.agent_orchestrator.models import InvocationContextData
+from syntara.agent_orchestrator.models.agent_state import AgentState, AgentStateFactory
 from syntara.agent_orchestrator.services.orchestration_service import OrchestrationService
 from syntara.audit.emitter import AuditActorContext
 
@@ -744,6 +748,64 @@ class TestToolEventProcessing:
         assert published_event["data"]["tool_name"] == "calculate_sum"
         # Should extract .content from ToolMessage object
         assert published_event["data"]["tool_output"] == '{"operation": "sum", "result": 8}'
+
+
+class TestShouldCallToolsRouting:
+    """Tests for the continue/stop routing decision after the generic agent node."""
+
+    def _make_state(self, last_message: AIMessage) -> AgentState:
+        """Build a minimal graph state whose last message is the given one."""
+        state = AgentStateFactory.create_initial_state(
+            prompt="test query",
+            session_id="test-session",
+            invocation_id=uuid4(),
+            actor_context=AuditActorContext(),
+        )
+        state["messages"] = [last_message]
+        return state
+
+    def test_unparsable_tool_call_does_not_route_to_end(self) -> None:
+        """A message whose only tool call has unparsable arguments must fail the loop.
+
+        Routing to END would complete the invocation as a success with the
+        preamble text as the answer, silently dropping the malformed call.
+        """
+        service = OrchestrationService(AsyncMock(), MagicMock())
+        state = self._make_state(
+            AIMessage(
+                content="Let me look that up for you.",
+                invalid_tool_calls=[
+                    {
+                        "name": "search_docs",
+                        "args": '{"query": ',
+                        "id": "call_1",
+                        "error": "Expecting value: line 1 column 10 (char 9)",
+                    }
+                ],
+            )
+        )
+
+        with pytest.raises(AgentOrchestratorError):
+            service._should_call_tools(state)
+
+    def test_valid_tool_calls_still_route_to_tools(self) -> None:
+        """A message with a well-formed tool call still routes to the ToolNode."""
+        service = OrchestrationService(AsyncMock(), MagicMock())
+        state = self._make_state(
+            AIMessage(
+                content="",
+                tool_calls=[{"name": "search_docs", "args": {"query": "servers"}, "id": "call_1"}],
+            )
+        )
+
+        assert service._should_call_tools(state) == AgentRoutes.TOOLS
+
+    def test_plain_answer_still_routes_to_end(self) -> None:
+        """A plain answer with no tool calls still ends the loop."""
+        service = OrchestrationService(AsyncMock(), MagicMock())
+        state = self._make_state(AIMessage(content="The answer is 42."))
+
+        assert service._should_call_tools(state) == END
 
 
 # T015: _build_streaming_result with llm_token_usage_log
