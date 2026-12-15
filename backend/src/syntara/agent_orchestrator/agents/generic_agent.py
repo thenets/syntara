@@ -27,6 +27,7 @@ from syntara.agent_orchestrator.audit.llm_interaction import (
 from syntara.agent_orchestrator.exceptions import (
     AgentOrchestratorError,
     EmptyLLMResponseError,
+    InvalidToolCallError,
     StructuredOutputValidationError,
 )
 from syntara.agent_orchestrator.models import GenericAgentResponse
@@ -301,6 +302,18 @@ class GenericAgent(BaseAgent):
         # Tool-call-only responses (empty text but tool_calls present) are valid;
         # check BEFORE mutating state so retry_with_backoff replays the original messages.
         answer = str(result_message.text)
+        # A tool call whose arguments failed to parse (parked by LangChain in
+        # invalid_tool_calls) is not a usable final answer: with no well-formed
+        # call to execute, the graph would route to END and complete the
+        # invocation with only the preamble text. Also checked before mutating
+        # state so a retry replays the original messages.
+        if result_message.invalid_tool_calls and not result_message.tool_calls:
+            self._dispatch_llm_error(
+                ctx,
+                LLMInteractionType.STANDARD,
+                "InvalidToolCallError",
+            )
+            raise InvalidToolCallError(invocation_id=str(ctx.invocation_id))
         if (not answer or not answer.strip()) and not result_message.tool_calls:
             # Emit EMPTY_RESPONSE event before raising
             self._dispatch_llm_error(
@@ -789,11 +802,13 @@ class GenericAgent(BaseAgent):
         ``tool_calls`` on the raw message. The graph routes any message with
         tool calls to the ToolNode, which has no matching tool for a toolless
         agent — every recovered completion would dispatch a bogus tool call and
-        re-enter the agent for another billed structured call. The resolved
-        answer is therefore stored as plain JSON content with the tool calls
-        stripped, so the node routes to END.
+        re-enter the agent for another billed structured call. A forced call
+        whose arguments fail to parse (``invalid_tool_calls``) must equally not
+        reach routing. The resolved answer is therefore stored as plain JSON
+        content with any tool calls (valid or unparsable) stripped, so the node
+        routes to END.
         """
-        if not raw_message.tool_calls:
+        if not (raw_message.tool_calls or raw_message.invalid_tool_calls):
             return raw_message
         return AIMessage(
             content=_json.dumps(parsed_output),

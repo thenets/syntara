@@ -31,7 +31,11 @@ from syntara.agent_orchestrator.agents.generic_agent import GenericAgent
 from syntara.agent_orchestrator.agents.orchestrator_agent import OrchestratorAgent
 from syntara.agent_orchestrator.constants import AgentRoutes
 from syntara.agent_orchestrator.context_manager.planner import ContextManagerPlanner
-from syntara.agent_orchestrator.exceptions import InvocationCancelledError, ToolSelectionUnavailableError
+from syntara.agent_orchestrator.exceptions import (
+    InvalidToolCallError,
+    InvocationCancelledError,
+    ToolSelectionUnavailableError,
+)
 from syntara.agent_orchestrator.models.agent_response import GenericAgentResponse
 from syntara.agent_orchestrator.models.agent_state import AgentState, AgentStateFactory
 from syntara.agent_orchestrator.models.context_data import InvocationContextData
@@ -1320,6 +1324,13 @@ class OrchestrationService:
         # If the LLM needs a tool call, then route to our ToolNode
         if isinstance(last_message, AIMessage) and last_message.tool_calls:
             return AgentRoutes.TOOLS
+
+        # A tool call whose arguments failed to parse must not end the loop:
+        # routing to END would complete the invocation as a success with only
+        # the preamble text as the answer, silently dropping the malformed
+        # call. Fail the invocation with a surfaced error instead.
+        if isinstance(last_message, AIMessage) and last_message.invalid_tool_calls:
+            raise InvalidToolCallError(invocation_id=str(state["invocation_id"]))
 
         # Otherwise, we stop (reply to the user)
         return END
