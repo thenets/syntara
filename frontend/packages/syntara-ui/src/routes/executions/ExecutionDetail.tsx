@@ -4,7 +4,6 @@ import '@xyflow/react/dist/style.css'
 import { AppRoute } from '../../app/AppRoute'
 import { SynPage, SynPageBody } from '../../components/layout/SynPage'
 import { SynPageHeader } from '../../components/layout/SynPageHeader'
-import { SynReactFlowViewportGuard } from '../../components/layout/SynReactFlowViewportGuard'
 import { SynPageTitle } from '../../components/SynPageTitle'
 import { detachPromise } from '../../utils/detachPromise'
 import { useDocLink } from '../../utils/docs/useDocLink'
@@ -53,94 +52,92 @@ export default function ExecutionDetail() {
   return (
     <SynPage>
       <SynPageTitle segments={[executionDetailPageHeading(execution, executionId), 'Workflow Runs']} />
-      <SynReactFlowViewportGuard returnTo={AppRoute.Executions.Root}>
-        <SynPageHeader
-          title={executionDetailPageHeading(execution, executionId)}
-          docLink={executionsDocLink}
-          titleProps={{ size: TitleSizes['2xl'] }}
-          titleAddons={
-            executionDetailHasTitleRowExtras(execution) ? (
-              <ExecutionDetailTitleRowAddons execution={execution} />
+      <SynPageHeader
+        title={executionDetailPageHeading(execution, executionId)}
+        docLink={executionsDocLink}
+        titleProps={{ size: TitleSizes['2xl'] }}
+        titleAddons={
+          executionDetailHasTitleRowExtras(execution) ? (
+            <ExecutionDetailTitleRowAddons execution={execution} />
+          ) : undefined
+        }
+        toolbar={
+          <ExecutionDetailHeaderToolbar
+            showApprovalActionStrip={Boolean(page.currentApproval ?? page.isApprovalLoading)}
+            isApprovalLoading={page.isApprovalLoading}
+            isApprovalPanelOpen={page.approval.panelOpen}
+            onReviewClick={page.approval.open}
+            showFormPromptActionStrip={Boolean(
+              page.isFormPromptLoading || page.currentFormPrompt?.status === 'pending'
+            )}
+            isFormPromptLoading={page.isFormPromptLoading}
+            isFormPromptPanelOpen={page.formPromptPanel.panelOpen}
+            onRespondClick={page.formPromptPanel.open}
+            historyCardOpen={page.historyCardOpen}
+            onToggleHistory={page.toggleHistoryCard}
+            editorTo={getWorkflowEditorRoute(execution?.workflow_id)}
+            onCopyToEditor={() => page.copyToEditorDialog.open(undefined)}
+            isCancellable={page.isCancellable}
+            executionId={executionId}
+            execution={execution}
+            onRetryFromFailureClick={page.retryPanel.open}
+            isRetryMode={page.retryPanel.isOpen}
+          />
+        }
+      />
+      <SynPageBody>
+        <ExecutionDetailContent
+          key={executionId}
+          historyCardOpen={
+            page.historyCardOpen &&
+            !page.approval.panelOpen &&
+            !page.formPromptPanel.panelOpen &&
+            !page.retryPanel.isOpen
+          }
+          approvalPanel={
+            page.hasOpenExecutionSidePanel && !page.retryPanel.isOpen ? (
+              <ExecutionDetailSidePanel
+                formPromptPanelOpen={page.formPromptPanel.panelOpen}
+                currentFormPrompt={page.currentFormPrompt}
+                formPromptNavigation={page.formPromptNavigation}
+                formPromptIndex={page.formPromptIndex}
+                formPromptCount={page.formPrompts.length}
+                executionId={executionId}
+                activityNameMap={page.activityNameMap}
+                onFormPromptClose={page.formPromptPanel.close}
+                onFormPromptSubmitted={page.formPromptPanel.dismiss}
+                approvalPanelOpen={page.approval.panelOpen}
+                currentApproval={page.currentApproval}
+                approvalMessage={page.approval.approvalMessage}
+                approvalNavigation={page.approvalNavigation}
+                currentApprovalIndex={page.currentIndex}
+                approvalCount={page.approvals.length}
+                onApprovalClose={page.approval.close}
+                onApprovalDecisionSubmitted={page.approval.dismiss}
+                onNavigate={(path) => detachPromise(navigate({ to: path }))}
+              />
             ) : undefined
           }
-          toolbar={
-            <ExecutionDetailHeaderToolbar
-              showApprovalActionStrip={Boolean(page.currentApproval ?? page.isApprovalLoading)}
-              isApprovalLoading={page.isApprovalLoading}
-              isApprovalPanelOpen={page.approval.panelOpen}
-              onReviewClick={page.approval.open}
-              showFormPromptActionStrip={Boolean(
-                page.isFormPromptLoading || page.currentFormPrompt?.status === 'pending'
-              )}
-              isFormPromptLoading={page.isFormPromptLoading}
-              isFormPromptPanelOpen={page.formPromptPanel.panelOpen}
-              onRespondClick={page.formPromptPanel.open}
-              historyCardOpen={page.historyCardOpen}
-              onToggleHistory={page.toggleHistoryCard}
-              editorTo={getWorkflowEditorRoute(execution?.workflow_id)}
-              onCopyToEditor={() => page.copyToEditorDialog.open(undefined)}
-              isCancellable={page.isCancellable}
-              executionId={executionId}
-              execution={execution}
-              onRetryFromFailureClick={page.retryPanel.open}
-              isRetryMode={page.retryPanel.isOpen}
-            />
-          }
+          retryPanelOpen={page.retryPanel.isOpen}
+          activityNameMap={page.activityNameMap}
+          activityTypeMap={page.activityTypeMap}
+          onRetryPanelClose={page.retryPanel.close}
+          workflow={page.workflow}
+          execution={execution}
+          activities={page.activities}
+          executionId={executionId}
+          executionsQuery={page.executionsQuery}
+          navigate={navigate}
+          filters={page.executionFilters}
+          onFilterChange={page.handleExecutionFilterChange}
+          paginationFooterProps={page.executionPaginationFooterProps}
+          onNodeClick={page.onCanvasNodeClick}
+          selectedStepId={page.selectedNodeId}
+          selectedStepName={page.selectedNodeName}
+          onStepSelect={page.onActivityRowSelect}
+          currentApprovalNodeId={resolveWaitingNodeHighlightId(page.currentFormPrompt, page.currentApproval)}
         />
-        <SynPageBody>
-          <ExecutionDetailContent
-            key={executionId}
-            historyCardOpen={
-              page.historyCardOpen &&
-              !page.approval.panelOpen &&
-              !page.formPromptPanel.panelOpen &&
-              !page.retryPanel.isOpen
-            }
-            approvalPanel={
-              page.hasOpenExecutionSidePanel && !page.retryPanel.isOpen ? (
-                <ExecutionDetailSidePanel
-                  formPromptPanelOpen={page.formPromptPanel.panelOpen}
-                  currentFormPrompt={page.currentFormPrompt}
-                  formPromptNavigation={page.formPromptNavigation}
-                  formPromptIndex={page.formPromptIndex}
-                  formPromptCount={page.formPrompts.length}
-                  executionId={executionId}
-                  activityNameMap={page.activityNameMap}
-                  onFormPromptClose={page.formPromptPanel.close}
-                  onFormPromptSubmitted={page.formPromptPanel.dismiss}
-                  approvalPanelOpen={page.approval.panelOpen}
-                  currentApproval={page.currentApproval}
-                  approvalMessage={page.approval.approvalMessage}
-                  approvalNavigation={page.approvalNavigation}
-                  currentApprovalIndex={page.currentIndex}
-                  approvalCount={page.approvals.length}
-                  onApprovalClose={page.approval.close}
-                  onApprovalDecisionSubmitted={page.approval.dismiss}
-                  onNavigate={(path) => detachPromise(navigate({ to: path }))}
-                />
-              ) : undefined
-            }
-            retryPanelOpen={page.retryPanel.isOpen}
-            activityNameMap={page.activityNameMap}
-            activityTypeMap={page.activityTypeMap}
-            onRetryPanelClose={page.retryPanel.close}
-            workflow={page.workflow}
-            execution={execution}
-            activities={page.activities}
-            executionId={executionId}
-            executionsQuery={page.executionsQuery}
-            navigate={navigate}
-            filters={page.executionFilters}
-            onFilterChange={page.handleExecutionFilterChange}
-            paginationFooterProps={page.executionPaginationFooterProps}
-            onNodeClick={page.onCanvasNodeClick}
-            selectedStepId={page.selectedNodeId}
-            selectedStepName={page.selectedNodeName}
-            onStepSelect={page.onActivityRowSelect}
-            currentApprovalNodeId={resolveWaitingNodeHighlightId(page.currentFormPrompt, page.currentApproval)}
-          />
-        </SynPageBody>
-      </SynReactFlowViewportGuard>
+      </SynPageBody>
 
       <CopyToEditorDialog
         isOpen={page.copyToEditorDialog.isOpen}

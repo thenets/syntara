@@ -353,6 +353,19 @@ describe('BuilderContent', () => {
     })
   })
 
+  describe('Canvas viewport guard', () => {
+    it('keeps the header and add step controls outside the canvas viewport guard', async () => {
+      await renderBuilder({ workflow: createWorkflowWithNodes(), isNew: false, workflowId: 'workflow-1' })
+
+      // The guard must wrap only the workflow canvas so the header and side panels stay
+      // reachable when the canvas is hidden at narrow viewport widths.
+      const viewportGuard = screen.getByTestId('viewport-guard')
+      expect(viewportGuard).toContainElement(screen.getByText('Task 1'))
+      expect(viewportGuard).not.toContainElement(screen.getByPlaceholderText('Workflow name'))
+      expect(viewportGuard).not.toContainElement(screen.getByRole('button', { name: 'Add step' }))
+    })
+  })
+
   describe('workflow builder feature flag proof of concept', () => {
     it('does not render the proof of concept when the flag is missing', async () => {
       await renderBuilderWithStoredFeatureFlag(null, {

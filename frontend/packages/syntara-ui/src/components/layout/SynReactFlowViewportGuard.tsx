@@ -16,13 +16,13 @@ type SynReactFlowViewportGuardProps = {
   returnTo?: SynEmptyStateViewportTooSmallProps['returnTo']
 }
 
-/** Hides page content and shows a full-page empty state when the viewport width is below 1024px (nav bar remains visible). Height is not gated. */
+/** Hides the wrapped React Flow canvas and shows an empty state in its place when the viewport width is below 1024px, so surrounding page content stays reachable. Height is not gated. */
 export function SynReactFlowViewportGuard({
   children,
   returnTo = AppRoute.Workflows.Root,
 }: SynReactFlowViewportGuardProps) {
   return (
-    <Stack style={panelContentStackStyle}>
+    <Stack style={panelContentStackStyle} data-testid="viewport-guard">
       <StackItem isFilled className={styles.content}>
         <Stack hasGutter style={panelContentStackStyle}>
           {children}
