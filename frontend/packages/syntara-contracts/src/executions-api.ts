@@ -1859,7 +1859,10 @@ export interface components {
         | {
             [key: string]: unknown
           }
+        | unknown[]
         | string
+        | number
+        | boolean
         | null
       /** Query Params */
       query_params?: {

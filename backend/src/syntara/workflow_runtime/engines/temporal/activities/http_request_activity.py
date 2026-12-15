@@ -182,7 +182,7 @@ async def execute_http_request_activity(
                 url=request_url,
                 headers=headers,
                 params=request_params,
-                json=config.body if isinstance(config.body, dict) else None,
+                json=config.body if isinstance(config.body, (dict, list, int, float, bool)) else None,
                 content=config.body if isinstance(config.body, str) else None,
                 timeout=float(timeout_seconds),
             )

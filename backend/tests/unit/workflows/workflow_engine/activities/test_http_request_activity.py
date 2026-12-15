@@ -147,6 +147,32 @@ class TestExecuteHttpRequestActivitySuccess:
         assert call_kwargs["json"] == {"key": "value"}
 
     @pytest.mark.asyncio
+    async def test_post_with_list_body(self) -> None:
+        resp = _mock_response(201, json_body={"id": 1})
+        config = {"method": "POST", "url": "https://example.com/api", "body": [{"id": 1}, {"id": 2}]}
+        with patch("httpx.AsyncClient.request", new_callable=AsyncMock, return_value=resp) as mock_req:
+            result = await execute_http_request_activity(config, None)
+        assert result["output"]["status_code"] == 201
+        call_kwargs = mock_req.call_args.kwargs
+        assert call_kwargs["json"] == [{"id": 1}, {"id": 2}]
+        assert call_kwargs["content"] is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("resolved_body", [[1, "a", None], 42, 3.5, True])
+    async def test_post_with_template_resolved_body(self, resolved_body: object) -> None:
+        """A body that resolved to a list, number or boolean must serialize as JSON.
+
+        Template expressions resolve before the activity validates config.
+        """
+        resp = _mock_response(200, json_body={"ok": True})
+        config = {"method": "POST", "url": "https://example.com/api", "body": resolved_body}
+        with patch("httpx.AsyncClient.request", new_callable=AsyncMock, return_value=resp) as mock_req:
+            await execute_http_request_activity(config, None)
+        call_kwargs = mock_req.call_args.kwargs
+        assert call_kwargs["json"] == resolved_body
+        assert call_kwargs["content"] is None
+
+    @pytest.mark.asyncio
     async def test_output_mapping_suppresses_fields(self) -> None:
         resp = _mock_response(200, json_body={"data": "x"})
         with patch("httpx.AsyncClient.request", new_callable=AsyncMock, return_value=resp):

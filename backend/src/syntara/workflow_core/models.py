@@ -475,7 +475,7 @@ class APIExecutorParameters(CredentialBindingsMixin, TemplateAwareBaseModel):
     method: HTTPMethod = Field(description="HTTP method")
     url: str | None = Field(default=None, description="Request URL (optional when a Secret URL credential provides it)")
     headers: dict[str, Any] = Field(default_factory=dict)
-    body: dict[str, Any] | str | None = None
+    body: dict[str, Any] | list[Any] | str | int | float | bool | None = None
     query_params: dict[str, Any] = Field(default_factory=dict)
     credential_id: str | None = Field(
         default=None,

@@ -27,7 +27,7 @@ class APIExecutorParameters:
         method (HTTPMethod): Supported HTTP methods for API requests.
         url (None | str | Unset): Request URL (optional when a Secret URL credential provides it)
         headers (APIExecutorParametersHeaders | Unset):
-        body (APIExecutorParametersBodyType0 | None | str | Unset):
+        body (APIExecutorParametersBodyType0 | bool | float | int | list[Any] | None | str | Unset):
         query_params (APIExecutorParametersQueryParams | Unset):
         credential_id (None | str | Unset): Syntara credential UUID for authentication or Secret URL.
         credential_bindings (list[CredentialBinding] | Unset): Host-side recipe-to-credential bindings for Execution
@@ -37,7 +37,7 @@ class APIExecutorParameters:
     method: HTTPMethod
     url: None | str | Unset = UNSET
     headers: APIExecutorParametersHeaders | Unset = UNSET
-    body: APIExecutorParametersBodyType0 | None | str | Unset = UNSET
+    body: APIExecutorParametersBodyType0 | bool | float | int | list[Any] | None | str | Unset = UNSET
     query_params: APIExecutorParametersQueryParams | Unset = UNSET
     credential_id: None | str | Unset = UNSET
     credential_bindings: list[CredentialBinding] | Unset = UNSET
@@ -58,11 +58,17 @@ class APIExecutorParameters:
         if not isinstance(self.headers, Unset):
             headers = self.headers.to_dict()
 
-        body: dict[str, Any] | None | str | Unset
+        body: bool | dict[str, Any] | float | int | list[Any] | None | str | Unset
         if isinstance(self.body, Unset):
             body = UNSET
         elif isinstance(self.body, APIExecutorParametersBodyType0):
             body = self.body.to_dict()
+        elif isinstance(self.body, list):
+            body = []
+            for body_type_1_item_data in self.body:
+                body_type_1_item = body_type_1_item_data
+                body.append(body_type_1_item)
+
         else:
             body = self.body
 
@@ -131,7 +137,9 @@ class APIExecutorParameters:
         else:
             headers = APIExecutorParametersHeaders.from_dict(_headers)
 
-        def _parse_body(data: object) -> APIExecutorParametersBodyType0 | None | str | Unset:
+        def _parse_body(
+            data: object,
+        ) -> APIExecutorParametersBodyType0 | bool | float | int | list[Any] | None | str | Unset:
             if data is None:
                 return data
             if isinstance(data, Unset):
@@ -144,7 +152,15 @@ class APIExecutorParameters:
                 return body_type_0
             except (TypeError, ValueError, AttributeError, KeyError):
                 pass
-            return cast(APIExecutorParametersBodyType0 | None | str | Unset, data)
+            try:
+                if not isinstance(data, list):
+                    raise TypeError()
+                body_type_1 = data
+
+                return body_type_1
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
+            return cast(APIExecutorParametersBodyType0 | bool | float | int | list[Any] | None | str | Unset, data)
 
         body = _parse_body(d.pop("body", UNSET))
 
