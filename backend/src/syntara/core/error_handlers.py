@@ -18,6 +18,10 @@ logger = structlog.stdlib.get_logger(__name__)
 _INSTANCE_MAX_LEN = 2048
 _DETAIL_MAX_LEN = 2000  # must match ErrorData.detail max_length
 
+# Retry-After hint (seconds) returned when the database is unavailable, so
+# clients and proxies back off instead of retrying in a tight loop.
+DATABASE_UNAVAILABLE_RETRY_AFTER_SECONDS = "30"
+
 INTERNAL_SERVER_ERROR: str = "Internal Server Error"
 REQUEST_VALIDATION_ERROR: str = "Request Validation Error"
 
@@ -378,6 +382,30 @@ def value_error_handler(request: Request, exc: ValueError) -> JSONResponse:
         retryable=False,
         instance=str(request.url),
     )
+
+
+def database_unavailable_handler(request: Request, exc: Exception) -> JSONResponse:
+    """Handle database connection failures with RFC 9457 format.
+
+    A failed database connection is a transient infrastructure problem, not
+    a bug in the request handler: answer with 503 Service Unavailable (plus
+    a Retry-After hint) so clients and proxies can distinguish it from a
+    generic server error and retry later.  Without this handler those
+    failures fall through to the catch-all handler and come back as 500.
+    """
+    logger.error("Database unavailable while handling API request", exc_info=exc)
+
+    response = create_problem_details_response(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        problem_type=PROBLEM_TYPES["service_unavailable"],
+        title="Service Unavailable",
+        detail="The database is currently unavailable. Please retry the request later.",
+        code="DATABASE_UNAVAILABLE",
+        retryable=True,
+        instance=str(request.url),
+    )
+    response.headers["Retry-After"] = DATABASE_UNAVAILABLE_RETRY_AFTER_SECONDS
+    return response
 
 
 def generic_exception_handler(request: Request, exc: Exception) -> JSONResponse:
