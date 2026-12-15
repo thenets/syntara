@@ -11,11 +11,13 @@ from fastapi.responses import JSONResponse
 from syntara.approvals.error_handlers import (
     approval_already_decided_handler,
     approval_already_requested_handler,
+    approval_awaited_by_execution_handler,
     approval_not_found_handler,
 )
 from syntara.approvals.exceptions import (
     ApprovalAlreadyDecidedError,
     ApprovalAlreadyRequestedError,
+    ApprovalAwaitedByExecutionError,
     ApprovalNotFoundError,
 )
 from syntara.approvals.models import ApprovalRequestStatus
@@ -242,6 +244,44 @@ class TestApprovalAlreadyDecidedHandler:
 
             data = json.loads(bytes(response.body).decode())
             assert data["detail"] == "The approval request has already been decided and cannot be modified"
+
+
+class TestApprovalAwaitedByExecutionHandler:
+    """Test suite for approval_awaited_by_execution_handler."""
+
+    def test_handles_approval_awaited_by_execution_error(self) -> None:
+        """Test handling of ApprovalAwaitedByExecutionError."""
+        request = Mock(spec=Request)
+        request.url = "https://api.example.com/api/v1/approvals/12345678-1234-1234-1234-123456789012"
+
+        approval_id = uuid4()
+        execution_id = uuid4()
+        exc = ApprovalAwaitedByExecutionError(approval_id, execution_id)
+        response = approval_awaited_by_execution_handler(request, exc)
+
+        assert isinstance(response, JSONResponse)
+        assert response.status_code == 409
+        assert response.media_type == "application/problem+json"
+
+        data = json.loads(bytes(response.body).decode())
+        assert data["type"] == PROBLEM_TYPES["resource_conflict"]
+        assert data["title"] == "Approval Awaited By Execution"
+        assert data["detail"] == (
+            "A running workflow execution is waiting on this approval request; submit a decision instead of deleting it"
+        )
+        assert data["code"] == "APPROVAL_AWAITED_BY_EXECUTION"
+        assert data["retryable"] is False
+        assert data["instance"] == "https://api.example.com/api/v1/approvals/12345678-1234-1234-1234-123456789012"
+
+    def test_uses_correct_http_status(self) -> None:
+        """Test that handler returns 409 status code."""
+        request = Mock(spec=Request)
+        request.url = "https://api.example.com/api/v1/approvals/test"
+
+        exc = ApprovalAwaitedByExecutionError(uuid4(), uuid4())
+        response = approval_awaited_by_execution_handler(request, exc)
+
+        assert response.status_code == 409
 
 
 class TestApprovalAlreadyRequestedHandler:

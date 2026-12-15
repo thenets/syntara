@@ -57,6 +57,17 @@ class ApprovalAlreadyRequestedError(ApprovalError):
         )
 
 
+@fastapi_exception(handler="syntara.approvals.error_handlers.approval_awaited_by_execution_handler")
+class ApprovalAwaitedByExecutionError(ApprovalError):
+    """Raised when deleting a pending approval that a live execution is waiting on."""
+
+    def __init__(self, approval_id: UUID, execution_id: UUID) -> None:
+        """Initialize exception with approval ID and execution ID."""
+        self.approval_id = approval_id
+        self.execution_id = execution_id
+        super().__init__(f"Approval request {approval_id} is awaited by execution {execution_id} and cannot be deleted")
+
+
 @fastapi_exception(handler="syntara.approvals.error_handlers.approval_not_authorized_handler")
 class ApprovalNotAuthorizedError(ApprovalError):
     """Raised when a user attempts to decide an approval they are not authorized for."""
