@@ -765,6 +765,25 @@ class AAPResourceReferenceMixin(CredentialBindingsMixin, BaseModel):
             raise SafeValueError(msg)
 
 
+def _verbosity_contract_json_schema(schema: dict[str, Any]) -> None:
+    """Keep the published verbosity contract as a plain enum reference.
+
+    The runtime field is optional so an unset verbosity can be distinguished
+    from an explicit 0 and the job template default applies at launch, but the
+    exported OpenAPI schema keeps the contract clients were generated from:
+    widening the response-reachable type with null would be a breaking API
+    change.
+    """
+    any_of = schema.get("anyOf") or []
+    ref = next((sub["$ref"] for sub in any_of if isinstance(sub, dict) and "$ref" in sub), None)
+    if ref is None:
+        return
+    schema.pop("anyOf", None)
+    schema.pop("title", None)
+    schema["$ref"] = ref
+    schema["default"] = 0
+
+
 class AAPJobTemplateExecutorParameters(AAPResourceReferenceMixin, TemplateAwareBaseModel):
     """Parameters for Ansible Automation Platform Job Template executor.
 
@@ -800,9 +819,10 @@ class AAPJobTemplateExecutorParameters(AAPResourceReferenceMixin, TemplateAwareB
     )
 
     # Job-specific prompt-on-launch fields
-    verbosity: AAPVerbosity = Field(
-        default=AAPVerbosity.NORMAL,
+    verbosity: AAPVerbosity | None = Field(
+        default=None,
         description="Job verbosity level (0-5)",
+        json_schema_extra=_verbosity_contract_json_schema,
     )
     job_type: AAPJobType | None = Field(
         default=None,

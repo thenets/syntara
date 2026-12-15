@@ -1492,6 +1492,16 @@ class TestBuildLaunchBody:
 
         assert body["verbosity"] == AAPVerbosity.NORMAL
 
+    def test_omits_verbosity_when_unset(self) -> None:
+        """Should not include verbosity in body when unset, so the job template default applies."""
+        from syntara.workflow_runtime.engines.models import AAPJobTemplateExecutorParameters
+        from syntara.workflow_runtime.engines.temporal.activities.aap_job_template_activity import _build_launch_body
+
+        config = AAPJobTemplateExecutorParameters(job_template_id=1)
+        body = _build_launch_body(config, inventory_id=None)
+
+        assert "verbosity" not in body
+
     def test_skips_empty_job_credentials_list(self) -> None:
         """Should not include credentials when empty list."""
         from syntara.workflow_runtime.engines.models import AAPJobTemplateExecutorParameters

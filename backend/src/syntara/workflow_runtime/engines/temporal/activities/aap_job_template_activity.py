@@ -61,7 +61,8 @@ class AAPJobExecutionError(AAPActivityExecutionError):
 
 # Mapping of config attribute → AAP launch body key.
 # Only truthy values are included to skip None, empty lists, empty dicts, and 0/False.
-# Exception: verbosity=0 is meaningful (NORMAL level), so we check is not None for it.
+# Exception: verbosity is included whenever it is set, so an explicit 0 (NORMAL level) is
+# sent while an unset value (None) lets the job template default apply.
 _LAUNCH_BODY_FIELDS: list[tuple[str, str]] = [
     ("job_credentials", "credentials"),
     ("extra_vars", "extra_vars"),
@@ -101,7 +102,8 @@ def _build_launch_body(
         body["instance_groups"] = [instance_group_id]
     for config_attr, api_key in _LAUNCH_BODY_FIELDS:
         value = getattr(config, config_attr)
-        # For verbosity, 0 is valid (NORMAL level), so check is not None
+        # For verbosity, check is not None so an explicit 0 (NORMAL level) is sent
+        # while an unset value (None) is omitted and the job template default applies
         # For all other fields, use truthiness to skip None, [], {}, "", 0, False
         if config_attr == "verbosity":
             if value is not None:
