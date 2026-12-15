@@ -85,8 +85,7 @@
         "type": "integer",
         "description": "Job verbosity level (0-5)",
         "minimum": 0,
-        "maximum": 5,
-        "default": 0
+        "maximum": 5
       },
       "timeout": {
         "type": "integer",

@@ -2132,9 +2132,10 @@ components:
           title: Credentialnames
           description: List of Ansible Automation Platform credential names to use (requires organization_name, resolved at launch time)
         verbosity:
-          $ref: '#/components/schemas/AAPVerbosity'
+          anyOf:
+            - $ref: '#/components/schemas/AAPVerbosity'
+            - type: 'null'
           description: Job verbosity level (0-5)
-          default: 0
         job_type:
           anyOf:
             - $ref: '#/components/schemas/AAPJobType'

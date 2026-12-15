@@ -800,8 +800,8 @@ class AAPJobTemplateExecutorParameters(AAPResourceReferenceMixin, TemplateAwareB
     )
 
     # Job-specific prompt-on-launch fields
-    verbosity: AAPVerbosity = Field(
-        default=AAPVerbosity.NORMAL,
+    verbosity: AAPVerbosity | None = Field(
+        default=None,
         description="Job verbosity level (0-5)",
     )
     job_type: AAPJobType | None = Field(

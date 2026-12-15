@@ -1627,11 +1627,8 @@ export interface components {
        * @description List of Ansible Automation Platform credential names to use (requires organization_name, resolved at launch time)
        */
       credentialNames?: string[] | null
-      /**
-       * @description Job verbosity level (0-5)
-       * @default 0
-       */
-      verbosity?: components['schemas']['AAPVerbosity']
+      /** @description Job verbosity level (0-5) */
+      verbosity?: components['schemas']['AAPVerbosity'] | null
       /** @description Job type override: 'run' or 'check' (dry run) */
       job_type?: components['schemas']['AAPJobType'] | null
       /**
