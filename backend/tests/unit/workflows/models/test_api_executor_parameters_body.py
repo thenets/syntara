@@ -51,3 +51,18 @@ class TestAPIExecutorParametersBody:
             }
         )
         assert config.body == resolved_body
+
+    def test_published_body_contract_unchanged(self) -> None:
+        """The exported OpenAPI schema keeps body as object|string|null.
+
+        Validation is more permissive than the published contract on purpose:
+        widening the response-reachable type list would break clients generated
+        from the contract, so the exported schema must stay as it was.
+        """
+        body_schema = APIExecutorParameters.model_json_schema()["properties"]["body"]
+        assert body_schema["title"] == "Body"
+        assert body_schema["anyOf"] == [
+            {"additionalProperties": True, "type": "object"},
+            {"type": "string"},
+            {"type": "null"},
+        ]

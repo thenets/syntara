@@ -469,13 +469,31 @@ class BashScriptExecutorParameters(ScriptExecutorParametersBase):
     """Parameters for Bash script executor."""
 
 
+def _body_contract_json_schema(schema: dict[str, Any]) -> None:
+    """Keep the published body contract as object|string|null.
+
+    Validation accepts lists and scalar JSON values so a body authored per the
+    http_request node schema (or produced by template resolution) validates, but
+    the exported OpenAPI schema keeps the contract clients were generated from:
+    widening the response-reachable type list would be a breaking API change.
+    """
+    schema["anyOf"] = [
+        {"additionalProperties": True, "type": "object"},
+        {"type": "string"},
+        {"type": "null"},
+    ]
+
+
 class APIExecutorParameters(CredentialBindingsMixin, TemplateAwareBaseModel):
     """Parameters for API executor (http_request activity)."""
 
     method: HTTPMethod = Field(description="HTTP method")
     url: str | None = Field(default=None, description="Request URL (optional when a Secret URL credential provides it)")
     headers: dict[str, Any] = Field(default_factory=dict)
-    body: dict[str, Any] | list[Any] | str | int | float | bool | None = None
+    body: dict[str, Any] | list[Any] | str | int | float | bool | None = Field(
+        default=None,
+        json_schema_extra=_body_contract_json_schema,
+    )
     query_params: dict[str, Any] = Field(default_factory=dict)
     credential_id: str | None = Field(
         default=None,
