@@ -45,7 +45,7 @@ info:
     Available node types and their configuration schemas are defined in the
     [Node Type Catalog](./catalog/node_type_catalog.json). Individual node schemas
     (config and result) are in the `executors/`, `control-nodes/`, and `triggers/` directories.
-  version: 2.0.2
+  version: 2.1.0
   contact:
     name: Syntara Team
 servers:
@@ -471,6 +471,8 @@ paths:
           schema:
             type: integer
             title: Version
+            minimum: 1
+            maximum: 2147483647
           description: Version number to retrieve
       responses:
         '200':
@@ -517,6 +519,8 @@ paths:
           schema:
             type: integer
             title: Version
+            minimum: 1
+            maximum: 2147483647
       requestBody:
         required: true
         content:
@@ -572,6 +576,8 @@ paths:
           schema:
             type: integer
             title: Version
+            minimum: 1
+            maximum: 2147483647
           description: Version number to publish
       requestBody:
         required: true
@@ -671,6 +677,8 @@ paths:
           schema:
             type: integer
             title: Version
+            minimum: 1
+            maximum: 2147483647
           description: Version number to restore
       responses:
         '200':
@@ -721,6 +729,8 @@ paths:
           schema:
             type: integer
             title: Version
+            minimum: 1
+            maximum: 2147483647
           description: Version number to export
       responses:
         '200':

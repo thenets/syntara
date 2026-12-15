@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Syntara API",
-    "version": "1.6.0",
+    "version": "1.7.0",
     "description": "A distributed multi-agent workflow orchestration system"
   },
   "servers": [
@@ -38436,7 +38436,9 @@
             "required": true,
             "schema": {
               "type": "integer",
-              "title": "Version"
+              "title": "Version",
+              "minimum": 1,
+              "maximum": 2147483647
             },
             "description": "Version number to retrieve"
           }
@@ -38621,7 +38623,9 @@
             "required": true,
             "schema": {
               "type": "integer",
-              "title": "Version"
+              "title": "Version",
+              "minimum": 1,
+              "maximum": 2147483647
             }
           }
         ],
@@ -38806,7 +38810,9 @@
             "required": true,
             "schema": {
               "type": "integer",
-              "title": "Version"
+              "title": "Version",
+              "minimum": 1,
+              "maximum": 2147483647
             },
             "description": "Version number to publish"
           }
@@ -39188,7 +39194,9 @@
             "required": true,
             "schema": {
               "type": "integer",
-              "title": "Version"
+              "title": "Version",
+              "minimum": 1,
+              "maximum": 2147483647
             },
             "description": "Version number to restore"
           }
@@ -39379,7 +39387,9 @@
             "required": true,
             "schema": {
               "type": "integer",
-              "title": "Version"
+              "title": "Version",
+              "minimum": 1,
+              "maximum": 2147483647
             },
             "description": "Version number to export"
           }

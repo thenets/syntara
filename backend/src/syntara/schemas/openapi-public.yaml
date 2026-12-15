@@ -14,7 +14,7 @@
 openapi: 3.1.0
 info:
   title: Syntara API
-  version: 1.6.0
+  version: 1.7.0
   description: A distributed multi-agent workflow orchestration system
 servers:
   - url: /api/v1
@@ -26457,6 +26457,8 @@ paths:
           schema:
             type: integer
             title: Version
+            minimum: 1
+            maximum: 2147483647
           description: Version number to retrieve
       responses:
         '200':
@@ -26585,6 +26587,8 @@ paths:
           schema:
             type: integer
             title: Version
+            minimum: 1
+            maximum: 2147483647
       requestBody:
         required: true
         content:
@@ -26711,6 +26715,8 @@ paths:
           schema:
             type: integer
             title: Version
+            minimum: 1
+            maximum: 2147483647
           description: Version number to publish
       requestBody:
         required: true
@@ -26974,6 +26980,8 @@ paths:
           schema:
             type: integer
             title: Version
+            minimum: 1
+            maximum: 2147483647
           description: Version number to restore
       responses:
         '200':
@@ -27106,6 +27114,8 @@ paths:
           schema:
             type: integer
             title: Version
+            minimum: 1
+            maximum: 2147483647
           description: Version number to export
       responses:
         '200':

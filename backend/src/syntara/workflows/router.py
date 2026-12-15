@@ -7,7 +7,7 @@ from io import BytesIO
 from typing import Annotated, Any, overload
 from uuid import UUID
 
-from fastapi import Depends, HTTPException, Query, Request, status
+from fastapi import Depends, HTTPException, Path, Query, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import StreamingResponse
 from fastapi.routing import APIRoute
@@ -117,6 +117,11 @@ _wf_perm_create = PermissionChecker(
 )
 
 WORKFLOW_NOT_FOUND: str = "Workflow not found"
+
+# Version numbers are 1-based and stored in an int32 column, so the path
+# parameter is bounded to that range; values outside it fail validation as 422
+# instead of reaching the database and failing there.
+VersionPathParam = Annotated[int, Path(ge=1, le=2147483647)]
 
 
 async def _populate_published_version_number(
@@ -497,7 +502,7 @@ async def list_workflow_versions(
 )
 async def get_workflow_version(
     workflow_id: UUID,
-    version: int,
+    version: VersionPathParam,
     service: Annotated[WorkflowService, Depends(get_workflow_service)],
 ) -> WorkflowVersionRead:
     """Get a specific workflow version."""
@@ -542,7 +547,7 @@ async def get_workflow_version(
 )
 async def publish_workflow_version(
     workflow_id: UUID,
-    version: int,
+    version: VersionPathParam,
     request: PublishVersionRequest,
     service: Annotated[WorkflowService, Depends(get_workflow_service)],
 ) -> PublishWorkflowVersionResponse:
@@ -585,7 +590,7 @@ async def unpublish_workflow(
 )
 async def restore_workflow_version(
     workflow_id: UUID,
-    version: int,
+    version: VersionPathParam,
     service: Annotated[WorkflowService, Depends(get_workflow_service)],
 ) -> WorkflowReadWithVersion:
     """Restore a previous workflow version as a new draft."""
@@ -615,7 +620,7 @@ def _sanitize_filename(name: str) -> str:
 )
 async def export_workflow_version(
     workflow_id: UUID,
-    version: int,
+    version: VersionPathParam,
     service: Annotated[WorkflowService, Depends(get_workflow_service)],
 ) -> StreamingResponse:
     """Export a workflow version definition as a downloadable JSON file."""
@@ -647,7 +652,7 @@ async def export_workflow_version(
 )
 async def update_workflow_version_metadata(
     workflow_id: UUID,
-    version: int,
+    version: VersionPathParam,
     request: WorkflowVersionUpdate,
     service: Annotated[WorkflowService, Depends(get_workflow_service)],
 ) -> WorkflowVersionRead:
