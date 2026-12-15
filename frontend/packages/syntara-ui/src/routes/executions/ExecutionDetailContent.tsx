@@ -3,7 +3,9 @@ import type { ExecutionsAPI } from '@syntara/contracts'
 import { useCallback, useMemo, useState } from 'react'
 import type React from 'react'
 
+import { AppRoute } from '../../app/AppRoute'
 import { SynPanelStack, SynPanelStackItem } from '../../components/layout/SynPanelStack'
+import { SynReactFlowViewportGuard } from '../../components/layout/SynReactFlowViewportGuard'
 import { ResizableDivider } from '../../components/ResizableDivider'
 import type { PaginationFooterProps } from '../../components/table/PaginationFooter'
 import { useFeatureFlag } from '../../providers/use-feature-flag'
@@ -167,15 +169,17 @@ function ExecutionDetailContentLayout({
         <SynPanelStack>
           {!isPanelExpanded && (
             <SynPanelStackItem isFilled>
-              <ExecutionViewContent
-                workflow={workflow}
-                executionStatus={execution?.status ?? null}
-                executionActivities={activities}
-                executionId={executionId}
-                onNodeClick={onNodeClick}
-                selectedActivityId={currentApprovalNodeId ?? selectedStepId}
-                retryPreviewPointIds={retryPreviewPointIds}
-              />
+              <SynReactFlowViewportGuard returnTo={AppRoute.Executions.Root}>
+                <ExecutionViewContent
+                  workflow={workflow}
+                  executionStatus={execution?.status ?? null}
+                  executionActivities={activities}
+                  executionId={executionId}
+                  onNodeClick={onNodeClick}
+                  selectedActivityId={currentApprovalNodeId ?? selectedStepId}
+                  retryPreviewPointIds={retryPreviewPointIds}
+                />
+              </SynReactFlowViewportGuard>
             </SynPanelStackItem>
           )}
 

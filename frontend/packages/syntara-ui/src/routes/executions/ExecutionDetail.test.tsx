@@ -1298,6 +1298,25 @@ describe('ExecutionDetail', () => {
     })
   })
 
+  describe('Canvas viewport guard', () => {
+    it('keeps run actions and details panel outside the canvas viewport guard', () => {
+      const queryClient = new QueryClient()
+      render(
+        <QueryClientProvider client={queryClient}>
+          <ExecutionDetail />
+        </QueryClientProvider>
+      )
+
+      // The guard must wrap only the workflow canvas so header actions and run details stay
+      // reachable when the canvas is hidden at narrow viewport widths.
+      const viewportGuard = screen.getByTestId('viewport-guard')
+      expect(viewportGuard).toContainElement(screen.getByTestId('execution-view-content'))
+      expect(viewportGuard).not.toContainElement(screen.getByTestId('execution-details-panel'))
+      expect(viewportGuard).not.toContainElement(screen.getByRole('button', { name: 'Cancel run' }))
+      expect(viewportGuard).not.toContainElement(screen.getByRole('button', { name: 'Run history' }))
+    })
+  })
+
   describe('ExecutionDetailContent rendering', () => {
     it('renders the resizable panel and execution view with node click handler', () => {
       const queryClient = new QueryClient()
