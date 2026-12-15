@@ -62,7 +62,9 @@ export interface paths {
      * @description Delete a pending approval request.
      *
      *     Only pending approval requests can be deleted. Attempting to delete an
-     *     already-decided approval returns 409 Conflict.
+     *     already-decided approval returns 409 Conflict, as does deleting a
+     *     pending approval that a running execution is waiting on — decide it
+     *     instead.
      */
     delete: operations['delete_approval']
     options?: never
