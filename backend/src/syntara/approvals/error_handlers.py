@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from syntara.approvals.exceptions import (
         ApprovalAlreadyDecidedError,
         ApprovalAlreadyRequestedError,
+        ApprovalAwaitedByExecutionError,
         ApprovalNotAuthorizedError,
         ApprovalNotFoundError,
     )
@@ -62,6 +63,22 @@ def approval_already_requested_handler(request: Request, exc: "ApprovalAlreadyRe
             f"'{exc.approval_node_id}' with loop_iteration_path {list(exc.loop_iteration_path)}"
         ),
         code="APPROVAL_ALREADY_REQUESTED",
+        retryable=False,
+        instance=str(request.url),
+    )
+
+
+def approval_awaited_by_execution_handler(request: Request, exc: "ApprovalAwaitedByExecutionError") -> JSONResponse:
+    """Handle ApprovalAwaitedByExecutionError with RFC 9457 format."""
+    logger.error("Approval awaited by a live execution", exc_info=exc)
+    return create_problem_details_response(
+        status_code=status.HTTP_409_CONFLICT,
+        problem_type=PROBLEM_TYPES["resource_conflict"],
+        title="Approval Awaited By Execution",
+        detail=(
+            "A running workflow execution is waiting on this approval request; submit a decision instead of deleting it"
+        ),
+        code="APPROVAL_AWAITED_BY_EXECUTION",
         retryable=False,
         instance=str(request.url),
     )

@@ -36,6 +36,7 @@ from syntara.approvals.clients.workflow_client import WorkflowApiClient
 from syntara.approvals.exceptions import (
     ApprovalAlreadyDecidedError,
     ApprovalAlreadyRequestedError,
+    ApprovalAwaitedByExecutionError,
     ApprovalNotAuthorizedError,
     ApprovalNotFoundError,
 )
@@ -562,6 +563,7 @@ class ApprovalService(UserReferenceResolverMixin, BaseService):
             ApprovalNotFoundError: If approval request not found
             ApprovalNotAuthorizedError: If the user is not authorized
             ApprovalAlreadyDecidedError: If approval is not in PENDING status
+            ApprovalAwaitedByExecutionError: If a live execution is waiting on this approval
 
         """
         approval: ApprovalRequest | None = await self._get_approval_by_id(approval_id)
@@ -589,6 +591,19 @@ class ApprovalService(UserReferenceResolverMixin, BaseService):
             if approval:
                 raise ApprovalAlreadyDecidedError(approval_id, approval.status)
             raise ApprovalNotFoundError(approval_id)
+
+        # A live execution pauses on a Temporal activity that completes only when
+        # the decision signal arrives. Committing this delete would leave that
+        # activity unresolvable until its decision window expires, so the caller
+        # must decide the approval instead; roll back and refuse. Rows whose
+        # execution has finished (or that reference no execution at all) are
+        # stray and stay deletable.
+        from syntara.workflows.models.execution import Execution, ExecutionStatus  # noqa: PLC0415
+
+        execution = await self.session.get(Execution, approval.execution_id)
+        if execution is not None and execution.status in (ExecutionStatus.RUNNING, ExecutionStatus.PAUSED):
+            await self.session.rollback()
+            raise ApprovalAwaitedByExecutionError(approval_id, approval.execution_id)
 
         await self.session.commit()
 
