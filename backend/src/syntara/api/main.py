@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, cast
 
+import redis.asyncio as redis_asyncio
 import structlog
 import uvicorn
 from fastapi import Depends, FastAPI, HTTPException, status
@@ -114,10 +115,20 @@ DB_PROBE_TIMEOUT_SECONDS = 2.0
 # query.
 DB_PROBE_CACHE_TTL_SECONDS = 2.0
 
+# Upper bound on the readiness Redis probe.  Redis backs rate limiting,
+# auth sessions and the runtime settings cache, so a replica that cannot
+# reach it must not receive traffic — but the check must still fail fast
+# rather than outliving the probe that started it.
+REDIS_PROBE_TIMEOUT_SECONDS = 2.0
+
+# How long a Redis probe outcome is reused before PING is issued again.
+# Same rationale as the database probe cache above.
+REDIS_PROBE_CACHE_TTL_SECONDS = 2.0
+
 
 @dataclass(frozen=True)
-class _DbProbeOutcome:
-    """A memoised database probe result.
+class _ProbeOutcome:
+    """A memoised probe result.
 
     ``error_detail`` is stored rather than an ``HTTPException`` so each
     caller raises a fresh exception instead of re-raising one shared
@@ -137,7 +148,8 @@ class _DbProbeOutcome:
         return "ok"
 
 
-_db_probe_cache: _DbProbeOutcome | None = None
+_db_probe_cache: _ProbeOutcome | None = None
+_redis_probe_cache: _ProbeOutcome | None = None
 
 
 async def _check_settings_catalog(session_factory: Any = None) -> None:  # noqa: ANN401
@@ -527,7 +539,7 @@ app.add_exception_handler(Exception, generic_exception_handler)
 
 
 async def _check_database() -> str:
-    """Verify database connectivity, the API's only hard dependency.
+    """Verify database connectivity, one of the API's hard dependencies.
 
     The probe is bounded well below the orchestrator's ``timeoutSeconds``
     so it fails fast rather than piling up.  Without a bound, a saturated
@@ -589,11 +601,72 @@ async def _check_database() -> str:
         logger.debug("Readiness check failed: database connectivity error", error=str(e), exc_info=True)
         error_detail = "Database is unreachable"
 
-    _db_probe_cache = _DbProbeOutcome(
+    _db_probe_cache = _ProbeOutcome(
         expires_at=time.monotonic() + DB_PROBE_CACHE_TTL_SECONDS,
         error_detail=error_detail,
     )
     return _db_probe_cache.resolve()
+
+
+async def _check_redis() -> str:
+    """Verify Redis connectivity, one of the API's hard dependencies.
+
+    Redis backs rate limiting, auth sessions and the runtime settings
+    cache, so a replica that cannot reach it must not receive traffic.
+    The probe mirrors :func:`_check_database`: bounded well below the
+    orchestrator's ``timeoutSeconds`` so it fails fast rather than
+    piling up, with the outcome cached so bursts of near-simultaneous
+    probes collapse into one PING and an outage does not multiply
+    failing connection attempts.  The probe client is short-lived so a
+    hung PING can never leave a stale connection behind.
+
+    Returns:
+        str: ``"ok"`` when the connectivity probe succeeded.
+
+    Raises:
+        HTTPException: 503 when Redis is unreachable or too slow.
+
+    """
+    # The memo is deliberately process-wide: every probe served by this
+    # worker shares it, which is what collapses a burst into one PING.
+    global _redis_probe_cache  # noqa: PLW0603
+
+    cached = _redis_probe_cache
+    if cached is not None and cached.expires_at > time.monotonic():
+        return cached.resolve()
+
+    error_detail: str | None = None
+    client: redis_asyncio.Redis | None = None
+    try:
+        settings = get_settings()
+        client = redis_asyncio.Redis(
+            host=settings.cache_host,
+            port=settings.cache_port,
+            db=settings.cache_db,
+            password=(settings.cache_password.get_secret_value() if settings.cache_password else None),
+        )
+        async with asyncio.timeout(REDIS_PROBE_TIMEOUT_SECONDS):
+            await client.ping()  # type: ignore[misc]
+    except TimeoutError:
+        logger.warning(
+            "Readiness check failed: Redis probe timed out",
+            timeout_seconds=REDIS_PROBE_TIMEOUT_SECONDS,
+        )
+        error_detail = f"Redis probe did not complete within {REDIS_PROBE_TIMEOUT_SECONDS}s"
+    except Exception as e:  # noqa: BLE001
+        # Any failure at all means "not ready"; a probe has no use for the
+        # distinction between one connectivity error and another.
+        logger.debug("Readiness check failed: Redis connectivity error", error=str(e), exc_info=True)
+        error_detail = "Redis is unreachable"
+    finally:
+        if client is not None:
+            await client.aclose()
+
+    _redis_probe_cache = _ProbeOutcome(
+        expires_at=time.monotonic() + REDIS_PROBE_CACHE_TTL_SECONDS,
+        error_detail=error_detail,
+    )
+    return _redis_probe_cache.resolve()
 
 
 @app.get("/healthz/live", tags=["Health"], include_in_schema=False)
@@ -635,9 +708,10 @@ async def liveness_check() -> dict[str, str]:
 async def readiness_check() -> dict[str, Any]:
     """Readiness probe: report whether the API can serve traffic.
 
-    Verifies database connectivity, the API's only hard dependency.  A
-    failure removes the pod from the Service endpoints without restarting
-    it, so the replica rejoins automatically once the database recovers.
+    Verifies connectivity to the API's hard dependencies: the database
+    and Redis.  A failure removes the pod from the Service endpoints
+    without restarting it, so the replica rejoins automatically once the
+    dependency recovers.
 
     Object storage is deliberately excluded: it is not a hard dependency,
     since an unconfigured or degraded S3 backend only disables file
@@ -648,10 +722,10 @@ async def readiness_check() -> dict[str, Any]:
         dict: Readiness status with database status
 
     Responses:
-        200: Service is ready and the database is connected
-        503: Database unreachable or slower than
-            ``DB_PROBE_TIMEOUT_SECONDS``. The body is an RFC 9457 problem
-            document, not the 200 payload shape.
+        200: Service is ready and its hard dependencies are connected
+        503: The database or Redis is unreachable or slower than its
+            probe timeout. The body is an RFC 9457 problem document,
+            not the 200 payload shape.
 
     Example:
         ```bash
@@ -670,10 +744,12 @@ async def readiness_check() -> dict[str, Any]:
         ```
 
     """
+    checks = {"database": await _check_database()}
+    await _check_redis()
     return {
         "status": "ready",
         "timestamp": datetime.now(UTC).isoformat(),
-        "checks": {"database": await _check_database()},
+        "checks": checks,
     }
 
 
