@@ -479,19 +479,19 @@ async def test_retry_converge_restores_when_a_quorum_branch_is_still_pending_rep
 async def test_retry_converge_raises_resolved_gate_failure(mock_wf: MagicMock) -> None:
     """A deferred gate failure is re-evaluated against resolved config and raised.
 
-    Both branches failed, so the 1-of-2 gate cannot be satisfied. The deferred
-    failure reason routes through the first wait (and its timeout-task cancellation)
-    and the converge raises a non-retryable gate failure rather than executing.
+    One branch completed and the other is unrecoverably skipped, so the 2-of-2
+    gate cannot be satisfied. The deferred failure reason routes through the
+    first wait (and its timeout-task cancellation) and the converge raises a
+    non-retryable gate failure rather than executing.
     """
     wf = _make_workflow({"retry_from_execution_id": "src-1", "eligible_point_ids": ["b1", "b2"]})
-    graph = _two_branch_converge_graph("any", 1)
+    graph = _two_branch_converge_graph("any", 2)
     # Not a replay candidate, so _maybe_restore_retry_converge is a no-op and the
     # resolved failure path owns the outcome.
     wf._retry_replay_candidates = set()
-    wf.failed_nodes = {"b1": "boom", "b2": "boom"}
-    wf.resolver.set_namespace("b1", {"status": "failed"})
-    wf.resolver.set_namespace("b2", {"status": "failed"})
-    wf._retry_converge_failure_reasons = {"join": "Converge node join: required 1 successful branches, got 0"}
+    wf.resolver.set_namespace("b1", {"status": "completed"})
+    wf.skipped_nodes.add("b2")
+    wf._retry_converge_failure_reasons = {"join": "Converge node join: required 2 branches to finish, got 1"}
     cancelled = MagicMock()
     wf._timeout_tasks = {"join": cancelled}
 
@@ -499,12 +499,40 @@ async def test_retry_converge_raises_resolved_gate_failure(mock_wf: MagicMock) -
     mock_wf.execute_activity = AsyncMock()
 
     with pytest.raises(ApplicationError) as excinfo:
-        await wf._execute_converge_node("join", {"strategy": "any", "n_required": 1}, None, graph)
+        await wf._execute_converge_node("join", {"strategy": "any", "n_required": 2}, None, graph)
 
     assert excinfo.value.type == "RetryConvergeGateFailure"
-    assert "required 1 successful branches" in str(excinfo.value)
+    assert "required 2 branches to finish, got 1" in str(excinfo.value)
     cancelled.cancel.assert_called_once()
     mock_wf.execute_activity.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_retry_converge_executes_when_failed_branches_meet_the_quorum(mock_wf: MagicMock) -> None:
+    """An "any" gate counts failed branches as finished, so it executes rather than raises.
+
+    Both branches failed, which satisfies the 1-of-2 gate. A deferred failure
+    reason recorded while a branch was still pending is re-evaluated against
+    the resolved configuration, and the converge runs.
+    """
+    wf = _make_workflow({"retry_from_execution_id": "src-1", "eligible_point_ids": ["b1", "b2"]})
+    graph = _two_branch_converge_graph("any", 1)
+    wf._retry_replay_candidates = set()
+    wf.failed_nodes = {"b1": "boom", "b2": "boom"}
+    wf.resolver.set_namespace("b1", {"status": "failed"})
+    wf.resolver.set_namespace("b2", {"status": "failed"})
+    wf._retry_converge_failure_reasons = {"join": "Converge node join: required 1 branches to finish, got 0"}
+    cancelled = MagicMock()
+    wf._timeout_tasks = {"join": cancelled}
+
+    mock_wf.wait_condition = AsyncMock()
+    mock_wf.execute_activity = AsyncMock(return_value={"output": {"status": "completed"}})
+
+    result = await wf._execute_converge_node("join", {"strategy": "any", "n_required": 1}, None, graph)
+
+    assert result == {"output": {"status": "completed"}}
+    cancelled.cancel.assert_called_once()
+    mock_wf.execute_activity.assert_called_once()
 
 
 @pytest.mark.asyncio

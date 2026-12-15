@@ -580,14 +580,25 @@ def test_converge_failure_message_reports_an_unmet_quorum() -> None:
     """When every branch is terminal but the quorum is short, the gate fails."""
     wf = _wf()
     graph = _two_branch_converge_graph({"strategy": "any", "n_required": 2})
-    # Both terminal: one succeeded, one skipped, so successes (1) < required (2).
+    # Both terminal: one succeeded, one skipped, so finished branches (1) < required (2).
     wf.resolver.set_namespace("b1", {"v": 1, "status": "completed"})
     wf.skipped_nodes.add("b2")
 
     message = wf._converge_failure_message("join", graph.get_node("join"), graph)
 
     assert message is not None
-    assert "required 2 successful branches" in message
+    assert "required 2 branches to finish" in message
+
+
+def test_converge_failure_message_passes_when_a_failed_branch_meets_the_quorum() -> None:
+    """A failed branch is finished, so it satisfies the quorum instead of failing the gate."""
+    wf = _wf()
+    graph = _two_branch_converge_graph({"strategy": "any", "n_required": 2})
+    wf.resolver.set_namespace("b1", {"v": 1, "status": "completed"})
+    wf.failed_nodes["b2"] = "boom"
+    wf.resolver.set_namespace("b2", {"status": "failed"})
+
+    assert wf._converge_failure_message("join", graph.get_node("join"), graph) is None
 
 
 def test_converge_failure_message_waits_on_retry_while_selected_branch_runs() -> None:
@@ -767,7 +778,7 @@ def test_retry_converge_gate_failure_reports_an_unmet_any_quorum() -> None:
     wf.skipped_nodes.add("b2")
     message = wf._retry_converge_gate_failure("join", {"strategy": "any", "n_required": 2}, graph)
     assert message is not None
-    assert "required 2 successful branches, got 1" in message
+    assert "required 2 branches to finish, got 1" in message
 
 
 def test_retry_converge_gate_failure_passes_when_the_quorum_is_met() -> None:

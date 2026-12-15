@@ -1227,7 +1227,7 @@ class OrchestratorWorkflow(WorkflowRetryMixin, WorkflowConvergeMixin, WorkflowAp
         # No control data = no port-based routing (regular executor node)
         return None
 
-    def _evaluate_predecessor(self, pred_id: str, graph: WorkflowGraph) -> bool | None:
+    def _evaluate_predecessor(self, pred_id: str, graph: WorkflowGraph, *, count_failed: bool = False) -> bool | None:
         """Evaluate a single predecessor for convergence.
 
         Returns:
@@ -1235,12 +1235,16 @@ class OrchestratorWorkflow(WorkflowRetryMixin, WorkflowConvergeMixin, WorkflowAp
             False if it is still pending (not yet in a terminal state),
             None if it should be skipped (already skipped or unreachable).
 
+        With ``count_failed`` a failed predecessor counts as completed: an
+        "any"-strategy gate counts a branch once it reaches a terminal state,
+        whether it succeeded or failed.
+
         """
         if pred_id in self.skipped_nodes:
             return None
 
         if pred_id in self.failed_nodes:
-            if pred_id in self._cof_failed_nodes:
+            if count_failed or pred_id in self._cof_failed_nodes:
                 return True
             return None
 
@@ -1258,7 +1262,9 @@ class OrchestratorWorkflow(WorkflowRetryMixin, WorkflowConvergeMixin, WorkflowAp
         """Check if predecessors of a converge node satisfy its convergence strategy.
 
         Strategy "all" (default): waits for every predecessor to complete or be skipped.
-        Strategy "any": waits for at least ``n_required`` predecessors to complete.
+        Strategy "any": waits for at least ``n_required`` predecessors to finish —
+        a branch counts whether it succeeded or failed; skipped branches stay
+        excluded.
 
         For conditional branching, skipped predecessors (on non-taken branches)
         are ignored using transitive skip detection.
@@ -1286,7 +1292,11 @@ class OrchestratorWorkflow(WorkflowRetryMixin, WorkflowConvergeMixin, WorkflowAp
             ):
                 return False
 
-            result = self._evaluate_predecessor(pred_id, graph)
+            result = self._evaluate_predecessor(
+                pred_id,
+                graph,
+                count_failed=strategy == ConvergeStrategy.ANY and self._failed_branches_count_toward_any_gate(),
+            )
             if result is True:
                 completed_count += 1
             elif result is False and strategy == ConvergeStrategy.ALL:
