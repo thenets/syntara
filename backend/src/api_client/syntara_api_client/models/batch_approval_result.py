@@ -31,6 +31,7 @@ class BatchApprovalResult:
         decided_by (None | Unset | UserReference): User who made the decision (if successful)
         decision_notes (None | str | Unset): Notes provided with the decision (echoed back from request)
         error (None | str | Unset): Error message if the decision failed
+        signal_delivery_error (None | str | Unset): Error if the workflow signal failed after the decision was recorded
     """
 
     approval_id: UUID
@@ -40,6 +41,7 @@ class BatchApprovalResult:
     decided_by: None | Unset | UserReference = UNSET
     decision_notes: None | str | Unset = UNSET
     error: None | str | Unset = UNSET
+    signal_delivery_error: None | str | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -85,6 +87,12 @@ class BatchApprovalResult:
         else:
             error = self.error
 
+        signal_delivery_error: None | str | Unset
+        if isinstance(self.signal_delivery_error, Unset):
+            signal_delivery_error = UNSET
+        else:
+            signal_delivery_error = self.signal_delivery_error
+
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
         field_dict.update(
@@ -103,6 +111,8 @@ class BatchApprovalResult:
             field_dict["decision_notes"] = decision_notes
         if error is not UNSET:
             field_dict["error"] = error
+        if signal_delivery_error is not UNSET:
+            field_dict["signal_delivery_error"] = signal_delivery_error
 
         return field_dict
 
@@ -184,6 +194,15 @@ class BatchApprovalResult:
 
         error = _parse_error(d.pop("error", UNSET))
 
+        def _parse_signal_delivery_error(data: object) -> None | str | Unset:
+            if data is None:
+                return data
+            if isinstance(data, Unset):
+                return data
+            return cast(None | str | Unset, data)
+
+        signal_delivery_error = _parse_signal_delivery_error(d.pop("signal_delivery_error", UNSET))
+
         batch_approval_result = cls(
             approval_id=approval_id,
             success=success,
@@ -192,6 +211,7 @@ class BatchApprovalResult:
             decided_by=decided_by,
             decision_notes=decision_notes,
             error=error,
+            signal_delivery_error=signal_delivery_error,
         )
 
         batch_approval_result.additional_properties = d

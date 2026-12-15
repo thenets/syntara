@@ -843,8 +843,12 @@ class ApprovalService(UserReferenceResolverMixin, BaseService):
 
         """
 
-        async def send_single_signal(workflow_client: WorkflowApiClient, decision: BatchApprovalDecision) -> None:
-            """Send a single workflow signal with error handling."""
+        async def send_single_signal(
+            workflow_client: WorkflowApiClient,
+            decision: BatchApprovalDecision,
+            result_obj: BatchApprovalResult,
+        ) -> None:
+            """Send a single workflow signal, recording delivery failures on the result."""
             try:
                 approval_id = decision.approval_id
                 approval = approvals[approval_id]
@@ -859,6 +863,9 @@ class ApprovalService(UserReferenceResolverMixin, BaseService):
                     temporal_activity_id=approval.temporal_activity_id,
                 )
             except Exception as e:
+                # The decision is already committed; report the delivery failure on
+                # the result instead of failing the request (best-effort, like decide()).
+                result_obj.signal_delivery_error = "Workflow signal delivery failed"
                 logger.exception(
                     "Failed to send approval signal for batch decision",
                     approval_id=decision.approval_id,
@@ -868,7 +875,7 @@ class ApprovalService(UserReferenceResolverMixin, BaseService):
         # Collect tasks for successful decisions with approved/rejected status only
         async with WorkflowApiClient() as client:
             tasks = [
-                send_single_signal(client, decision)
+                send_single_signal(client, decision, result_obj)
                 for result_obj, decision in zip(results, decisions, strict=False)
                 if result_obj.success
                 and decision.status in (BatchApprovalDecisionStatus.APPROVED, BatchApprovalDecisionStatus.REJECTED)
